@@ -106,7 +106,7 @@ where
         )
     }
 
-    fn new_with_storage_inner<IF, N, PS, R, S, U>(
+    fn new_with_storage_inner<IF, N, PS, R, S, U, OR>(
         config: BabelRouterConfig,
         interface_table: IF,
         neighbour_table: N,
