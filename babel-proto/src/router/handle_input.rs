@@ -675,12 +675,15 @@ where
         source_addr: &Address<A>,
         seqno_req: SeqnoRequestSlice<'_>,
     ) -> Result<(), BabelError<A>> {
-        let idx = NeighbourIndex {
+        let requester = NeighbourIndex {
             iface: interface.key(),
             addr: *source_addr,
         };
-        let Some(_neighbour) = self.neighbor_table.inner.get_by_key(&idx) else {
-            return Err(BabelError::TlvFromUnknownNeighbour("route_request", idx));
+        let Some(_neighbour) = self.neighbor_table.inner.get_by_key(&requester) else {
+            return Err(BabelError::TlvFromUnknownNeighbour(
+                "route_request",
+                requester,
+            ));
         };
 
         // AE **MUST NOT** be zero for this TLV
@@ -693,29 +696,33 @@ where
             return Err(BabelError::HopCountCannotBeZero);
         }
 
+        // Resolve the requested address.
         let ae = AddressEncoding::try_from(seqno_req.ae())?;
         let prefix_bytes = seqno_req.prefix(ae.implied_prefix_octets())?;
-
         let prefix = Address::from_bytes(ae, prefix_bytes)?;
+
         if let Some(selected_route) = self
             .route_table
             .get_selected_mut(&RouteDestination::new(prefix, seqno_req.plen())?)
         {
+            // If this router does not have a valid route for this prefix, do nothing.
             if selected_route.computed_metric().is_infinite() {
                 return Ok(());
             }
 
-            if selected_route.seqno >= seqno_req.seqno()
+            // IF the current selected route seqno is not lower than the requested seqno
+            // OR the router ID is different for the selected route
+            // THEN queue an update.
+            //
+            // This happens if the requesting router has missed an update.
+            if !(selected_route.seqno < seqno_req.seqno())
                 || selected_route.source().router_id != RouterId::from(seqno_req.router_id())
             {
                 self.update_queue.queue_route_response(
                     now,
                     interface,
                     *selected_route.destination(),
-                    NeighbourIndex {
-                        iface: *interface.handle(),
-                        addr: *source_addr,
-                    },
+                    requester,
                 )?;
                 return Ok(());
             }
@@ -731,10 +738,7 @@ where
                         now,
                         interface,
                         *selected_route.destination(),
-                        NeighbourIndex {
-                            iface: *interface.handle(),
-                            addr: *source_addr,
-                        },
+                        requester,
                     )?;
                 } else if seqno_req.hop_count() >= 2 {
                     let request = SeqnoRequest::new(
@@ -743,10 +747,7 @@ where
                         seqno_req.plen(),
                         requested_router_id,
                         seqno_req.seqno(),
-                        Some(NeighbourIndex {
-                            iface: *interface.handle(),
-                            addr: *source_addr,
-                        }),
+                        Some(requester),
                         DEFAULT_REQUEST_RETRIES,
                         Duration::from_secs(DEFAULT_REQUEST_INTERVAL_SEC).into(),
                         seqno_req.hop_count(),
@@ -5716,6 +5717,42 @@ mod test {
 
             assert_eq!(answers(&mut r), alloc::vec![answer_to_requester(iface)]);
             assert_eq!(pending_requests(&r), alloc::vec![]);
+        }
+
+        /// Two seqnos exactly 2^15 apart are incomparable modulo 2^16: neither is smaller than
+        /// the other, so `<`, `>`, `<=` and `>=` are all false between them. The route's seqno
+        /// is then "no smaller" than the request's, and the node MUST answer — a check written as
+        /// `route >= request` lets the request fall through every branch instead.
+        #[test]
+        fn a_request_for_a_seqno_exactly_half_the_space_away_is_answered() {
+            let mut r = router("node_1");
+            let t0 = Instant::from_secs(0);
+            let iface = one_route(&mut r, t0, ORIGIN_1);
+
+            let incomparable = ROUTE_SEQNO.wrapping_add(0x8000);
+            assert_eq!(
+                SeqNo(ROUTE_SEQNO).partial_cmp(&SeqNo(incomparable)),
+                None,
+                "the premise of this test: the two seqnos do not compare"
+            );
+
+            request(
+                &mut r,
+                t0,
+                iface,
+                NEIGHBOUR_2_ADDR,
+                incomparable,
+                HOPS,
+                ORIGIN_1,
+            );
+
+            assert_eq!(answers(&mut r), alloc::vec![answer_to_requester(iface)]);
+            assert_eq!(pending_requests(&r), alloc::vec![]);
+            assert_eq!(
+                route_seqno(&mut r, iface),
+                SeqNo(ROUTE_SEQNO),
+                "answering does not touch the route's seqno"
+            );
         }
 
         /// "either the router-ids are different or [...]" — a request names the originator it
