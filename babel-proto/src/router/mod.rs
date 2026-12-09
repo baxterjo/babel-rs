@@ -11,20 +11,21 @@ use crate::data_structures::originated_route::originated_route_entry::{
     OriginatedRoute, OriginatedRouteIndex,
 };
 use crate::data_structures::originated_route::originated_route_table::OriginatedRouteTable;
-use crate::data_structures::pending_seqno::{PendingSeqnoRequestTable, SeqnoRequest};
+use crate::data_structures::pending_seqno::pending_seqno_entry::SeqnoRequest;
+use crate::data_structures::pending_seqno::pending_seqno_table::PendingSeqnoRequestTable;
 use crate::data_structures::route::{Route, RouteTable};
 use crate::data_structures::source::{Source, SourceTable};
 use crate::data_structures::updates::{Update, UpdateQueue};
 use crate::data_types::seqno::SeqNo;
 use crate::data_types::{Address, RouterId};
-use crate::data_views::{AllRoutesMut, Selection};
+use crate::data_views::{AllRoutesMut, AnyRoute, Selection};
 use crate::error::BabelError;
 use crate::extension::address::AddressExt;
 use crate::extension::parser_state::ParserStateExt;
 use crate::extension::{NoExtension, NoStateExtension};
 use crate::metric::Metric;
 use crate::router::config::BabelRouterConfig;
-use crate::utils::{Instant, ManagedSlice, Timer};
+use crate::utils::{Instant, ManagedSlice};
 
 pub mod config;
 pub mod handle_input;
@@ -74,10 +75,9 @@ where
 {
     /// Create a new Babel Router from config.
     #[cfg(any(feature = "std", feature = "alloc"))]
-    pub fn new(now: Instant, config: BabelRouterConfig) -> Self {
+    pub fn new(config: BabelRouterConfig) -> Self {
         use alloc::vec::Vec;
         Self::new_with_storage_inner(
-            now,
             config,
             Vec::new(),
             Vec::new(),
@@ -91,12 +91,10 @@ where
 
     /// Create a new Babel Router with user provided, statically sized storage.
     pub fn new_with_storage(
-        now: Instant,
         config: BabelRouterConfig,
         storage: BorrowedMemoryPool<'storage, A>,
     ) -> Self {
         Self::new_with_storage_inner(
-            now,
             config,
             storage.interface_table,
             storage.neighbour_table,
@@ -109,7 +107,6 @@ where
     }
 
     fn new_with_storage_inner<IF, N, PS, R, S, U, OR>(
-        now: Instant,
         config: BabelRouterConfig,
         interface_table: IF,
         neighbour_table: N,
@@ -332,6 +329,17 @@ where
                     &self.iface_table,
                     &self.neighbor_table,
                 );
+
+                // The triggered update goes to every interface, so a learned winner answers any
+                // forwarded seqno request it satisfies, wherever its reply is owed — babeld's
+                // `send_update(NULL, ...)` path, which calls `satisfy_request(..., NULL)`.
+                if let Some(AnyRoute::Learned(route)) =
+                    winner.and_then(|winner| group.iter().find(|route| route.key() == winner))
+                    && route.computed_metric().is_finite()
+                {
+                    self.pending_seqno
+                        .satisfy(&dest, route.source().router_id, route.seqno, None);
+                }
             }
         }
 

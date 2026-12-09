@@ -1,4 +1,4 @@
-use crate::data_structures::interface::{InterfaceConfig, InterfaceError, InterfaceHandle};
+use crate::data_structures::interface::{InterfaceConfig, InterfaceHandle};
 use crate::data_types::address_encoding::AddressFamily;
 use crate::data_types::seqno::SeqNo;
 use crate::data_types::{Address, Interval};
@@ -188,6 +188,7 @@ mod test {
     use core::net::{Ipv4Addr, Ipv6Addr};
 
     use super::*;
+    use crate::data_structures::interface::InterfaceError;
     use crate::data_types::address_encoding::AddressEncoding;
     use crate::extension::NoExtension;
 

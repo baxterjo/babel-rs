@@ -65,7 +65,10 @@ impl BabelRouterConfig {
         self.route_expiry_multiplier = multiplier;
     }
 
-    /// Sets the starting seqno for the router. Default is 0.
+    /// Sets the starting seqno of the router. Default is 0.
+    ///
+    /// This seqno is what the router broadcasts for self originated routes. It is global to all
+    /// self originated routes.
     pub fn set_starting_seqno(&mut self, value: SeqNo) {
         self.starting_seqno = value;
     }

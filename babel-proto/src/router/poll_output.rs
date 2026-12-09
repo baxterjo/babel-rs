@@ -192,11 +192,19 @@ where
                 &mut active_dest,
                 &mut next_poll,
                 &mut self.source_table,
+                &mut self.pending_seqno,
                 AllRoutes::new(&self.originated_routes, &self.route_table),
                 LocalOrigin {
                     router_id: self.id,
                     seqno: self.route_seqno,
                 },
+                writer
+            ));
+
+            b_trace!("Polling for seqno requests");
+            writer = ok_or_try_send!(self.pending_seqno.poll_for_requests(
+                interface,
+                &mut active_dest,
                 writer
             ));
 
@@ -327,6 +335,11 @@ where
             }
         });
 
+        // Drop the forwarded seqno requests that have outlived their expiry.
+        if let Some(remaining) = self.pending_seqno.poll_tick(now) {
+            next_poll = Some(next_poll.map_or(remaining, |cur| cur.min(remaining)));
+        }
+
         // This is the only place where route selection is done, so polling output is required to
         // update the routing table.
         if self.route_selection_due {
@@ -434,10 +447,9 @@ mod test {
     /// `Instant::now` is `std` only, and it would put the router's birth decades ahead of the `t0`
     /// every test below starts from.
     fn router(name: &'static str) -> BabelRouter<'static> {
-        BabelRouter::new(
-            Instant::from_secs(0),
-            BabelRouterConfig::new(RouterId::try_from(name).expect("bad router id")),
-        )
+        BabelRouter::new(BabelRouterConfig::new(
+            RouterId::try_from(name).expect("bad router id"),
+        ))
     }
 
     fn iface_handle(name: &str) -> InterfaceHandle {

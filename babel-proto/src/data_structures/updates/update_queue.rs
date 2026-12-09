@@ -1,5 +1,6 @@
 use crate::data_structures::interface::{Interface, InterfaceHandle, InterfaceTable};
 use crate::data_structures::neighbour::{NeighbourIndex, NeighbourTable};
+use crate::data_structures::pending_seqno::pending_seqno_table::PendingSeqnoRequestTable;
 use crate::data_structures::source::SourceTable;
 use crate::data_structures::updates::{Update, UpdateError};
 use crate::data_types::RouterId;
@@ -98,12 +99,21 @@ impl<'storage, A: AddressExt> UpdateQueue<'storage, A> {
         }
     }
 
+    /// Queues an update for `destination` in reply to a request from `neighbour`.
+    ///
+    /// 3.8.1: the reply goes "either [...] to a multicast address on the interface on which the
+    /// request was received, or to the unicast address of the neighbour that sent the request",
+    /// and the interface's unicast preference decides which.
+    ///
+    /// An `urgent` reply is sent within the urgent timeout (3.1), even if an update for the same
+    /// destination is already waiting out its rate limit; a non-urgent one is held to it.
     pub(crate) fn queue_route_response(
         &mut self,
         now: Instant,
         interface: &Interface<A>,
         destination: RouteDestination<A>,
         neighbour: NeighbourIndex<A>,
+        urgent: bool,
     ) -> Result<(), UpdateError> {
         self.add_update(
             Update::new(
@@ -113,12 +123,35 @@ impl<'storage, A: AddressExt> UpdateQueue<'storage, A> {
                 !interface.prefer_ucast,
                 false,
                 *interface.update_retry_interval,
-                // The spec does not hold route request responses to the same "urgency" standard as
-                // triggered updates. So keep this at 1 to keep traffic low.
+                // A reply answers one request, so it is sent once. A lost one is recovered by the
+                // requester asking again.
                 1,
             ),
-            false,
+            urgent,
         )
+    }
+
+    /// Queues an urgent update for `destination` to every neighbour on `interface`, which is how
+    /// the reply to a forwarded seqno request is relayed.
+    ///
+    /// The pending seqno table remembers the interface a request came in on, not who sent it, so
+    /// the reply goes to everybody there. Over multicast that is one TLV, and it reaches every
+    /// neighbour on the link that asked; on an interface that prefers unicast, each neighbour gets
+    /// a copy.
+    pub(crate) fn queue_seqno_reply(
+        &mut self,
+        now: Instant,
+        interface: &Interface<A>,
+        destination: RouteDestination<A>,
+        neighbours: &NeighbourTable<A>,
+    ) {
+        for neighbour in neighbours.neighbours_for_iface(&interface.key()) {
+            if let Err(err) =
+                self.queue_route_response(now, interface, destination, neighbour.key(), true)
+            {
+                b_debug!("Failed to add update for {:?} - {:?}", destination, err);
+            }
+        }
     }
 
     /// Adds an update destined to a neighbour.
@@ -168,6 +201,7 @@ impl<'storage, A: AddressExt> UpdateQueue<'storage, A> {
         active_dest: &mut DestAddr<A>,
         next_poll: &mut Duration,
         sources: &mut SourceTable<'_, A>,
+        pending_seqno: &mut PendingSeqnoRequestTable<'_, A>,
         routes: AllRoutes<'_, '_, A>,
         origin: LocalOrigin,
         mut writer: PacketWriterStep<'output, Ready>,
@@ -392,6 +426,24 @@ impl<'storage, A: AddressExt> UpdateQueue<'storage, A> {
                         &destination.prefix().as_wire()[..trim.into()],
                     )?
                     .finish_tlv()?;
+
+                // A learned route advertised to the whole interface answers any forwarded seqno
+                // request whose reply is owed here, as babeld's `flushupdates` does. babeld only
+                // ever writes updates interface-wide; here an update can go unicast to a single
+                // neighbour, and that does not reach the other neighbours on the link that may be
+                // the ones waiting. So only a multicast packet answers the request.
+                if active_dest.is_multicast()
+                    && let (Some(AnyRoute::Learned(_)), Some(advertisement)) =
+                        (route_opt, advertisement)
+                    && advertisement.metric.is_finite()
+                {
+                    pending_seqno.satisfy(
+                        destination,
+                        advertisement.router_id,
+                        advertisement.seqno,
+                        Some(interface.key()),
+                    );
+                }
 
                 sent_dest = Some(*destination);
                 update.send_count = update.send_count.saturating_sub(1);
@@ -1169,6 +1221,7 @@ mod test {
                     &mut dest,
                     &mut next_poll,
                     &mut empty_sources(),
+                    &mut PendingSeqnoRequestTable::new_with_storage(Vec::new()),
                     AllRoutes::new(&tables.originated, &tables.routes),
                     origin(),
                     writer,
@@ -1977,6 +2030,7 @@ mod test {
                     &mut dest,
                     &mut next_poll,
                     &mut empty_sources(),
+                    &mut PendingSeqnoRequestTable::new_with_storage(Vec::new()),
                     AllRoutes::new(&tables.originated, &tables.routes),
                     origin(),
                     writer,
