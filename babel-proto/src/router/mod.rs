@@ -13,6 +13,7 @@ use crate::data_structures::originated_route::originated_route_entry::{
 use crate::data_structures::originated_route::originated_route_table::OriginatedRouteTable;
 use crate::data_structures::pending_seqno::pending_seqno_entry::SeqnoRequest;
 use crate::data_structures::pending_seqno::pending_seqno_table::PendingSeqnoRequestTable;
+use crate::data_structures::requests::{OutgoingRequest, RequestKind, RequestQueue, RequestTarget};
 use crate::data_structures::route::{Route, RouteTable};
 use crate::data_structures::source::{Source, SourceTable};
 use crate::data_structures::updates::{Update, UpdateQueue};
@@ -60,6 +61,8 @@ where
 
     pub(crate) originated_routes: OriginatedRouteTable<'storage, A>,
 
+    pub(crate) request_queue: RequestQueue<'storage, A>,
+
     // Router state
     pub(crate) route_selection_due: bool,
 
@@ -86,6 +89,7 @@ where
             Vec::new(),
             Vec::new(),
             Vec::new(),
+            Vec::new(),
         )
     }
 
@@ -103,10 +107,15 @@ where
             storage.source_table,
             storage.update_queue,
             storage.originated_routes,
+            storage.request_queue,
         )
     }
 
-    fn new_with_storage_inner<IF, N, PS, R, S, U, OR>(
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "one argument per table the router owns"
+    )]
+    fn new_with_storage_inner<IF, N, PS, R, S, U, OR, RQ>(
         config: BabelRouterConfig,
         interface_table: IF,
         neighbour_table: N,
@@ -115,6 +124,7 @@ where
         source_table: S,
         update_queue: U,
         originated_routes: OR,
+        request_queue: RQ,
     ) -> Self
     where
         IF: Into<ManagedSlice<'storage, Option<Interface<A>>>>,
@@ -124,6 +134,7 @@ where
         S: Into<ManagedSlice<'storage, Option<Source<A>>>>,
         U: Into<ManagedSlice<'storage, Option<Update<A>>>>,
         OR: Into<ManagedSlice<'storage, Option<OriginatedRoute<A>>>>,
+        RQ: Into<ManagedSlice<'storage, Option<OutgoingRequest<A>>>>,
     {
         Self {
             id: config.id,
@@ -133,10 +144,15 @@ where
             iface_table: InterfaceTable::new_with_storage(interface_table),
             neighbor_table: NeighbourTable::new_with_storage(neighbour_table),
             pending_seqno: PendingSeqnoRequestTable::new_with_storage(pending_seqno_table),
-            route_table: RouteTable::new_with_storage(route_table, config.route_expiry_multiplier),
+            route_table: RouteTable::new_with_storage(
+                route_table,
+                config.route_expiry_multiplier,
+                config.route_refresh_point,
+            ),
             source_table: SourceTable::new_with_storage(source_table),
             update_queue: UpdateQueue::new_with_storage(update_queue),
             originated_routes: OriginatedRouteTable::new_with_storage(originated_routes),
+            request_queue: RequestQueue::new_with_storage(request_queue),
             route_selection_due: false,
             _state_ext_marker: PhantomData,
             _addr_ext_marker: PhantomData,
@@ -155,6 +171,14 @@ where
     ///
     /// The returned handle will be used to refer to the real interface that packets will be sent
     /// and receieved on.
+    ///
+    /// The next poll of the new interface carries a wildcard Route Request, so its neighbours send
+    /// their full routing tables rather than this router waiting out their update interval
+    /// ([Section 3.8.2](https://datatracker.ietf.org/doc/html/rfc8966#name-sending-requests)
+    /// allows a request at any time; babeld sends this one too). An interface that prefers
+    /// unicast has no neighbours yet to address it to, so it sends none. The request is only a
+    /// shortcut, so if the request queue is full it is not retried: the neighbours' periodic
+    /// updates fill the table in anyway.
     pub fn register_interface(
         &mut self,
         now: Instant,
@@ -163,7 +187,16 @@ where
     where
         A: AddressExt,
     {
-        Ok(self.iface_table.register_interface(now, config)?)
+        let handle = self.iface_table.register_interface(now, config)?;
+
+        let _ = self.request_queue.queue(
+            &self.iface_table,
+            &self.neighbor_table,
+            RequestTarget::Multicast(handle),
+            RequestKind::Route(None),
+        );
+
+        Ok(handle)
     }
 
     /// Inserts a self originated route into the protocol, or changes the metric of one already
@@ -283,6 +316,7 @@ where
             &self.iface_table,
             &self.neighbor_table,
             &mut self.update_queue,
+            &mut self.request_queue,
         )
     }
 

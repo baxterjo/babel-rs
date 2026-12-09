@@ -18,5 +18,9 @@ pub mod pending_seqno;
 /// Table containing pending updates.
 pub mod updates;
 
+/// Table containing requests this router owes its neighbours, as described in
+/// [3.8.2](https://datatracker.ietf.org/doc/html/rfc8966#name-sending-requests).
+pub mod requests;
+
 /// Table containing routes that are originated from this router. These routes do not expire.
 pub mod originated_route;
