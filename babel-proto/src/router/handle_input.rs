@@ -781,8 +781,10 @@ where
             requested_router_id,
             requested_seqno,
             interface.key(),
+            // babeld's "fairly recent" window.
+            interface.hello_timer.duration().min(Duration::from_secs(1)),
         ) {
-            b_debug!("Seqno request redundant with one already forwarded - not forwarded");
+            b_debug!("Seqno request redundant with one just forwarded - not forwarded");
             return Ok(());
         }
 
@@ -794,16 +796,27 @@ where
         // Forward to the selected route's next hop, unless that is the requester: sending the
         // request straight back would only bounce it between the two until its hops run out. Then
         // fall back to the next hop of any other feasible route.
+        //
+        // 3.8.1.2: the fallback MUST be a feasible route if there is one, and otherwise SHOULD be
+        // any (finite, not feasible) route. babeld's `find_best_route` picks the lowest metric, so
+        // within each tier the lowest computed metric wins.
         let next_hop = if selected_next_hop != requester {
             Some(selected_next_hop)
         } else {
             let sources = &self.source_table;
-            self.route_table
-                .inner
-                .iter_run(|route| route.destination().cmp(&destination))
-                .filter(|route| route.neighbour() != &requester && is_eligible(sources, route))
+            let others = || {
+                self.route_table
+                    .inner
+                    .iter_run(|route| route.destination().cmp(&destination))
+                    .filter(|route| {
+                        route.neighbour() != &requester && route.computed_metric().is_finite()
+                    })
+            };
+            others()
+                .filter(|route| is_eligible(sources, route))
+                .min_by_key(|route| *route.computed_metric())
+                .or_else(|| others().min_by_key(|route| *route.computed_metric()))
                 .map(|route| *route.neighbour())
-                .next()
         };
         let Some(next_hop) = next_hop else {
             b_debug!("No next hop other than the requester - seqno request not forwarded");
@@ -6823,6 +6836,63 @@ mod test {
             );
         }
 
+        /// A forwarded request is sent once, so if it is lost only the requester's own resend can
+        /// get it through. The redundancy check only holds for babeld's "fairly recent" window,
+        /// `min(hello interval, 1 s)`: a repeat inside it is a duplicate and dropped, a resend
+        /// seconds later is forwarded again.
+        #[test]
+        fn the_requesters_resend_is_forwarded_again_after_the_redundancy_window() {
+            let mut r = router("node_1");
+            let t0 = Instant::from_secs(0);
+            let iface = one_route(&mut r, t0, ORIGIN_1);
+
+            request(
+                &mut r,
+                t0,
+                iface,
+                NEIGHBOUR_2_ADDR,
+                NEWER_SEQNO,
+                HOPS,
+                ORIGIN_1,
+            );
+            assert_eq!(
+                sent_requests(&mut r, t0, iface),
+                alloc::vec![SentRequest::to_next_hop(NEWER_SEQNO, HOPS - 1)],
+            );
+
+            let soon = t0 + Duration::from_millis(500);
+            request(
+                &mut r,
+                soon,
+                iface,
+                NEIGHBOUR_2_ADDR,
+                NEWER_SEQNO,
+                HOPS,
+                ORIGIN_1,
+            );
+            assert_eq!(
+                sent_requests(&mut r, soon, iface),
+                alloc::vec![],
+                "a repeat within the window is a duplicate"
+            );
+
+            let resend = t0 + Duration::from_secs(2);
+            request(
+                &mut r,
+                resend,
+                iface,
+                NEIGHBOUR_2_ADDR,
+                NEWER_SEQNO,
+                HOPS,
+                ORIGIN_1,
+            );
+            assert_eq!(
+                sent_requests(&mut r, resend, iface),
+                alloc::vec![SentRequest::to_next_hop(NEWER_SEQNO, HOPS - 1)],
+                "the requester's resend is forwarded again"
+            );
+        }
+
         /// As in babeld's `request_redundant`, the same request from an interface the entry does
         /// not reply on is not redundant: it is forwarded again, and the reply widened to every
         /// interface.
@@ -6956,12 +7026,12 @@ mod test {
             assert_eq!(answers(&mut r), reply_on(iface));
         }
 
-        /// As in babeld's `flushupdates`, the request is also answered when an update that
-        /// satisfies it is written out on the interface its reply is owed on — here the
-        /// triggered update that follows a better route through another neighbour being
-        /// selected, which no received update answered on arrival.
+        /// A better route through another neighbour, at the requested seqno, is not selected when
+        /// it arrives, so nothing answers the request then. The selection that follows queues a
+        /// triggered update to every interface, and that answers it, as babeld's
+        /// `send_update(NULL, ...)` does — before the request is ever forwarded.
         #[test]
-        fn a_request_is_answered_when_a_satisfying_update_is_sent() {
+        fn a_request_is_answered_by_the_triggered_update_when_a_better_route_wins() {
             let mut r = router("node_1");
             let t0 = Instant::from_secs(0);
             let iface = one_route(&mut r, t0, ORIGIN_1);
@@ -6986,18 +7056,12 @@ mod test {
                 &[UpdateTlv::v6(PLEN, &PREFIX_A_WIRE, 10).seqno(NEWER_SEQNO)],
             );
             assert!(is_selected(&mut r, iface, NEIGHBOUR_3_ADDR, PREFIX_A, PLEN));
-            assert_eq!(
-                pending_requests(&r).len(),
-                1,
-                "the premise: nothing answered it on arrival"
-            );
-
+            assert_eq!(pending_requests(&r), alloc::vec![]);
             assert_eq!(
                 sent_requests(&mut r, t0, iface),
                 alloc::vec![],
-                "the triggered update goes out first and answers it, so it is never forwarded"
+                "answered before it was ever forwarded"
             );
-            assert_eq!(pending_requests(&r), alloc::vec![]);
         }
 
         /// An update from the originator at the requested seqno or newer answers the request: the
@@ -7047,6 +7111,198 @@ mod test {
                 answers(&mut r),
                 reply_on(iface),
                 "the reply goes to every neighbour on the interface the request came in on"
+            );
+        }
+
+        /// Sends everything the router owes at `now`.
+        fn flush(r: &mut BabelRouter<'static>, now: Instant) {
+            while let Output::Transmit(_) = r.poll_output(now).expect("poll should succeed") {}
+        }
+
+        /// Files a forwarded request for `PREFIX_A/64` at [`ROUTE_SEQNO`], from neighbour 2 on
+        /// `iface` — one the selected route already satisfies, as if no update had answered it
+        /// yet.
+        fn file_satisfied_request(
+            r: &mut BabelRouter<'static>,
+            now: Instant,
+            iface: InterfaceHandle,
+        ) {
+            r.pending_seqno
+                .record(
+                    now,
+                    SeqnoRequest::forwarded(
+                        now,
+                        dest(PREFIX_A, PLEN),
+                        RouterId::from(&ORIGIN_1),
+                        SeqNo(ROUTE_SEQNO),
+                        nbr_idx(iface, NEIGHBOUR_2_ADDR),
+                        nbr_idx(iface, NEIGHBOUR_1_ADDR),
+                        HOPS - 1,
+                    ),
+                )
+                .expect("the pending table has room");
+        }
+
+        /// Sends a route request for `PREFIX_A/64` from `from`.
+        fn route_request_from(
+            r: &mut BabelRouter<'static>,
+            now: Instant,
+            iface: InterfaceHandle,
+            from: Ipv6Addr,
+        ) {
+            let pkt = PacketBuilder::new()
+                .route_request(AE_IPV6, PLEN, &PREFIX_A_WIRE)
+                .build();
+            r.handle_input(now, receive(iface, from, ReceiveDestination::Unicast, &pkt))
+                .expect("route request should be handled");
+        }
+
+        /// An update written to the whole interface answers a request whose reply is owed there.
+        #[test]
+        fn a_satisfying_update_multicast_on_the_interface_answers_the_request() {
+            let mut r = router("node_1");
+            let t0 = Instant::from_secs(0);
+            let iface = one_route(&mut r, t0, ORIGIN_1);
+            file_satisfied_request(&mut r, t0, iface);
+
+            route_request_from(&mut r, t0, iface, NEIGHBOUR_3_ADDR);
+            flush(&mut r, t0);
+
+            assert_eq!(pending_requests(&r), alloc::vec![]);
+        }
+
+        /// A unicast update reaches only the neighbour it is addressed to, not the others on the
+        /// link who may be the ones waiting, so it does not answer the request.
+        #[test]
+        fn a_satisfying_update_unicast_to_another_neighbour_does_not_answer_the_request() {
+            let mut r = router("node_1");
+            let t0 = Instant::from_secs(0);
+            let mut config: InterfaceConfig<NoExtension> =
+                InterfaceConfig::new_wired(iface_handle("iface_1"), NODE_ADDR.into());
+            config.set_mcast_hello_interval(IFACE_INTERVAL);
+            config.set_prefer_ucast(true);
+            let iface = r
+                .register_interface(t0, config)
+                .expect("register should succeed");
+            r.poll_output(t0).expect("poll should succeed");
+            for addr in [NEIGHBOUR_1_ADDR, NEIGHBOUR_2_ADDR, NEIGHBOUR_3_ADDR] {
+                established_neighbour(&mut r, t0, iface, addr);
+            }
+            send_updates(
+                &mut r,
+                t0,
+                iface,
+                NEIGHBOUR_1_ADDR,
+                ORIGIN_1,
+                &[UpdateTlv::v6(PLEN, &PREFIX_A_WIRE, 100).seqno(ROUTE_SEQNO)],
+            );
+            flush(&mut r, t0);
+            file_satisfied_request(&mut r, t0, iface);
+
+            route_request_from(&mut r, t0, iface, NEIGHBOUR_3_ADDR);
+            flush(&mut r, t0);
+
+            assert_eq!(
+                pending_requests(&r).len(),
+                1,
+                "the unicast answer to neighbour 3 does not reach neighbour 2"
+            );
+        }
+
+        /// An entry replying on every interface is answered by the triggered update that route
+        /// selection sends to every interface, as babeld's `send_update(NULL, ...)` satisfies the
+        /// request: here a better route at the requested seqno wins only after it has arrived.
+        #[test]
+        fn a_triggered_update_on_every_interface_answers_a_request_owed_on_several() {
+            let mut r = router("node_1");
+            let t0 = Instant::from_secs(0);
+            let iface = one_route(&mut r, t0, ORIGIN_1);
+            let iface_2 = drained_iface(&mut r, t0, "iface_2");
+            established_neighbour(&mut r, t0, iface_2, NEIGHBOUR_2_ADDR);
+            drain_updates(&mut r);
+
+            for on in [iface, iface_2] {
+                request(
+                    &mut r,
+                    t0,
+                    on,
+                    NEIGHBOUR_2_ADDR,
+                    NEWER_SEQNO,
+                    HOPS,
+                    ORIGIN_1,
+                );
+            }
+            assert_eq!(
+                pending_requests(&r)
+                    .iter()
+                    .map(|p| p.reply_on)
+                    .collect::<Vec<_>>(),
+                alloc::vec![None],
+                "the premise: the reply is owed on every interface"
+            );
+
+            // A better route through neighbour 3 at the requested seqno. It is not selected when
+            // it arrives, only by the selection that follows.
+            send_updates(
+                &mut r,
+                t0,
+                iface,
+                NEIGHBOUR_3_ADDR,
+                ORIGIN_1,
+                &[UpdateTlv::v6(PLEN, &PREFIX_A_WIRE, 10).seqno(NEWER_SEQNO)],
+            );
+
+            assert!(is_selected(&mut r, iface, NEIGHBOUR_3_ADDR, PREFIX_A, PLEN));
+            assert_eq!(pending_requests(&r), alloc::vec![]);
+        }
+
+        /// 3.8.1.2: with the selected route through the requester and no feasible alternative,
+        /// the request SHOULD still go to the next hop of a route that is not feasible.
+        #[test]
+        fn a_request_from_the_selected_next_hop_falls_back_to_an_unfeasible_route() {
+            let mut r = router("node_1");
+            let t0 = Instant::from_secs(0);
+            let iface = one_route(&mut r, t0, ORIGIN_1);
+
+            // Advertising the route records its feasibility distance at ROUTE_SEQNO.
+            route_request_from(&mut r, t0, iface, NEIGHBOUR_2_ADDR);
+            flush(&mut r, t0);
+
+            // An older seqno through neighbour 3: a finite route, but not feasible.
+            send_updates(
+                &mut r,
+                t0,
+                iface,
+                NEIGHBOUR_3_ADDR,
+                ORIGIN_1,
+                &[UpdateTlv::v6(PLEN, &PREFIX_A_WIRE, 100).seqno(ROUTE_SEQNO - 1)],
+            );
+            let through_3 = RouteIndex {
+                destination: dest(PREFIX_A, PLEN),
+                neighbour: nbr_idx(iface, NEIGHBOUR_3_ADDR),
+            };
+            assert!(
+                !is_eligible_in_table(&mut r, &through_3),
+                "the premise: the only alternative is not feasible"
+            );
+            drain_updates(&mut r);
+
+            request(
+                &mut r,
+                t0,
+                iface,
+                NEIGHBOUR_1_ADDR,
+                NEWER_SEQNO,
+                HOPS,
+                ORIGIN_1,
+            );
+
+            assert_eq!(
+                pending_requests(&r)
+                    .iter()
+                    .map(|p| p.send_to)
+                    .collect::<Vec<_>>(),
+                alloc::vec![Some(nbr_idx(iface, NEIGHBOUR_3_ADDR))],
             );
         }
     }

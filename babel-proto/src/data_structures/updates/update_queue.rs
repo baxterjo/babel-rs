@@ -427,10 +427,14 @@ impl<'storage, A: AddressExt> UpdateQueue<'storage, A> {
                     )?
                     .finish_tlv()?;
 
-                // A learned route advertised on this interface answers any forwarded seqno request
-                // whose reply is owed here, as babeld's `flushupdates` does.
-                if let (Some(AnyRoute::Learned(_)), Some(advertisement)) =
-                    (route_opt, advertisement)
+                // A learned route advertised to the whole interface answers any forwarded seqno
+                // request whose reply is owed here, as babeld's `flushupdates` does. babeld only
+                // ever writes updates interface-wide; here an update can go unicast to a single
+                // neighbour, and that does not reach the other neighbours on the link that may be
+                // the ones waiting. So only a multicast packet answers the request.
+                if active_dest.is_multicast()
+                    && let (Some(AnyRoute::Learned(_)), Some(advertisement)) =
+                        (route_opt, advertisement)
                     && advertisement.metric.is_finite()
                 {
                     pending_seqno.satisfy(

@@ -41,10 +41,11 @@ where
         router_id: RouterId,
         seqno: SeqNo,
         iface: InterfaceHandle,
+        window: Duration,
     ) -> bool {
         self.inner
             .get_by_key(&SeqnoRequestIndex::new(destination, router_id))
-            .is_some_and(|request| request.makes_redundant(now, seqno, iface))
+            .is_some_and(|request| request.makes_redundant(now, seqno, iface, window))
     }
 
     /// Records a forwarded request, refreshing the entry already held for the same (prefix,

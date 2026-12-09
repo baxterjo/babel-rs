@@ -18,7 +18,7 @@ use crate::data_structures::source::{Source, SourceTable};
 use crate::data_structures::updates::{Update, UpdateQueue};
 use crate::data_types::seqno::SeqNo;
 use crate::data_types::{Address, RouterId};
-use crate::data_views::{AllRoutesMut, Selection};
+use crate::data_views::{AllRoutesMut, AnyRoute, Selection};
 use crate::error::BabelError;
 use crate::extension::address::AddressExt;
 use crate::extension::parser_state::ParserStateExt;
@@ -329,6 +329,17 @@ where
                     &self.iface_table,
                     &self.neighbor_table,
                 );
+
+                // The triggered update goes to every interface, so a learned winner answers any
+                // forwarded seqno request it satisfies, wherever its reply is owed — babeld's
+                // `send_update(NULL, ...)` path, which calls `satisfy_request(..., NULL)`.
+                if let Some(AnyRoute::Learned(route)) =
+                    winner.and_then(|winner| group.iter().find(|route| route.key() == winner))
+                    && route.computed_metric().is_finite()
+                {
+                    self.pending_seqno
+                        .satisfy(&dest, route.source().router_id, route.seqno, None);
+                }
             }
         }
 

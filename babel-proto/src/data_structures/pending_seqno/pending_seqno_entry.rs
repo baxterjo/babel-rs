@@ -63,6 +63,11 @@ pub struct SeqnoRequest<A: AddressExt> {
     ///
     /// Restarted every time the request is recorded, and the entry expires when it runs out.
     expiry: Timer,
+    /// When the request was last recorded, and so forwarded.
+    ///
+    /// The redundancy check only holds for a short window after this; see
+    /// [`Self::makes_redundant`].
+    recorded_at: Instant,
     /// The neighbour the request is still to be forwarded to, `None` once it has been sent.
     send_to: Option<NeighbourIndex<A>>,
     /// The Hop Count the forwarded request goes out with.
@@ -90,6 +95,7 @@ impl<A: AddressExt> SeqnoRequest<A> {
             seqno,
             reply_on: Some(requester.iface),
             expiry: Timer::from_duration(now, REQUEST_TIMEOUT),
+            recorded_at: now,
             send_to: Some(next_hop),
             hop_count,
         }
@@ -146,24 +152,35 @@ impl<A: AddressExt> SeqnoRequest<A> {
             self.reply_on = None;
         }
         self.expiry = incoming.expiry;
+        self.recorded_at = incoming.recorded_at;
         self.send_to = incoming.send_to;
         self.hop_count = incoming.hop_count;
     }
 
-    /// Whether a request for `seqno` that arrived on `iface` adds nothing to this one, which is
-    /// still live.
+    /// Whether a request for `seqno` that arrived on `iface` adds nothing to this one.
     ///
-    /// 3.8.1.2: redundant "if the node has recently sent a request with the same prefix,
+    /// 3.8.1.2: redundant "if the node has *recently* sent a request with the same prefix,
     /// router-id, and a seqno that is not smaller modulo 2^16". As in babeld's
     /// `request_redundant`, a request from an interface this entry does not reply on is not
     /// redundant: it is forwarded again so that its requester hears the reply.
+    ///
+    /// "Recently" is `window` after the request was forwarded: babeld's "fairly recent" window of
+    /// `min(hello interval, 1 s)`. It suppresses duplicates arriving together, such as several
+    /// neighbours asking at once. It is deliberately much shorter than the entry's lifetime: a
+    /// forwarded request is sent once and never resent, so if it is lost, the requester's own
+    /// resends, seconds later, are the only way the request gets through again (3.8.1.2:
+    /// "subsequent copies may be forwarded to a different neighbour"). babeld suppresses those for
+    /// the entry's whole lifetime, because its `max > 0` branch assumes the entry will be resent,
+    /// which a forwarded one never is.
     pub(crate) fn makes_redundant(
         &self,
         now: Instant,
         seqno: SeqNo,
         iface: InterfaceHandle,
+        window: Duration,
     ) -> bool {
         !self.is_expired(now)
+            && now - self.recorded_at < window
             // Two seqnos 2^15 apart do not compare, and neither is then smaller than the other.
             && self.seqno.partial_cmp(&seqno) != Some(core::cmp::Ordering::Less)
             && self.reply_on.is_none_or(|reply_on| reply_on == iface)

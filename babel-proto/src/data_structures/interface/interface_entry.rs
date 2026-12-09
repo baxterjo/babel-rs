@@ -15,18 +15,6 @@ use crate::utils::{Duration, DurationMultiplier, Instant, InternallyKeyed, Timer
 // TODO: Make this a const generic for interface?
 pub const MAX_OTHER_ADDRESSES: usize = 3;
 
-/// The spec default maximum number of retries for a request.
-pub const DEFAULT_REQUEST_RETRIES: u8 = 3;
-
-/// The spec default number of seconds to wait between retrying a request.
-///
-/// The spec default also has a backoff strategy of doubling this interval every time a request is
-/// sent.
-pub const DEFAULT_REQUEST_INTERVAL_SEC: u64 = 2;
-
-// The spec default hop count for seqno requests.
-pub const DEFAULT_HOP_COUNT: u8 = 64;
-
 /// Interfaces that speak the Babel Protocol
 #[derive(Debug, Clone, Copy)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
