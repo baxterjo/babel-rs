@@ -37,28 +37,10 @@ impl<A: AddressExt> RouteDestination<A> {
         &self.prefix_len
     }
 
-    /// The AE and Prefix field a Route Request or Seqno Request for this destination carries.
-    ///
-    /// RFC 8966 [4.6.10](https://datatracker.ietf.org/doc/html/rfc8966#name-route-request) and
-    /// [4.6.11](https://datatracker.ietf.org/doc/html/rfc8966#name-seqno-request) encode the
-    /// prefix the same way: `Plen/8` rounded upwards octets, less the ones the encoding implies,
-    /// and never compressed.
+    /// The AE and Prefix field a Route Request or Seqno Request for this destination carries. See
+    /// [`Address::request_prefix`].
     pub(crate) fn request_prefix(&self) -> (AddressEncoding<A::Encoding>, &[u8]) {
-        Self::request_prefix_of(&self.prefix, self.prefix_len)
-    }
-
-    /// [`Self::request_prefix`] for a prefix and length that are not held as a
-    /// [`RouteDestination`].
-    pub(crate) fn request_prefix_of(
-        prefix: &Address<A>,
-        prefix_len: u8,
-    ) -> (AddressEncoding<A::Encoding>, &[u8]) {
-        let ae = prefix.encoding();
-        let wire = prefix.as_wire();
-        let len = usize::from(prefix_len.div_ceil(8))
-            .saturating_sub(ae.implied_prefix_octets())
-            .min(wire.len());
-        (ae, &wire[..len])
+        self.prefix.request_prefix(self.prefix_len)
     }
 
     pub(crate) fn contains(&self, other: &Self) -> bool {

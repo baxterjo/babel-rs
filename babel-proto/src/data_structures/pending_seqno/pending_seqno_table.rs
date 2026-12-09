@@ -159,8 +159,7 @@ where
                 continue;
             }
 
-            let (ae, prefix) =
-                RouteDestination::request_prefix_of(request.prefix(), *request.prefix_len());
+            let (ae, prefix) = request.prefix().request_prefix(*request.prefix_len());
 
             b_debug!(
                 "[SEND] SeqnoRequest - iface: {:?}, dest: {:?} - prefix: {:?}, plen: {}, seqno: \

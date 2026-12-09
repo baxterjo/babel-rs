@@ -144,12 +144,11 @@ where
             iface_table: InterfaceTable::new_with_storage(interface_table),
             neighbor_table: NeighbourTable::new_with_storage(neighbour_table),
             pending_seqno: PendingSeqnoRequestTable::new_with_storage(pending_seqno_table),
-            route_table: {
-                let mut table =
-                    RouteTable::new_with_storage(route_table, config.route_expiry_multiplier);
-                table.route_refresh_point = config.route_refresh_point;
-                table
-            },
+            route_table: RouteTable::new_with_storage(
+                route_table,
+                config.route_expiry_multiplier,
+                config.route_refresh_point,
+            ),
             source_table: SourceTable::new_with_storage(source_table),
             update_queue: UpdateQueue::new_with_storage(update_queue),
             originated_routes: OriginatedRouteTable::new_with_storage(originated_routes),
@@ -177,7 +176,9 @@ where
     /// their full routing tables rather than this router waiting out their update interval
     /// ([Section 3.8.2](https://datatracker.ietf.org/doc/html/rfc8966#name-sending-requests)
     /// allows a request at any time; babeld sends this one too). An interface that prefers
-    /// unicast has no neighbours yet to address it to, so it sends none.
+    /// unicast has no neighbours yet to address it to, so it sends none. The request is only a
+    /// shortcut, so if the request queue is full it is not retried: the neighbours' periodic
+    /// updates fill the table in anyway.
     pub fn register_interface(
         &mut self,
         now: Instant,
@@ -188,7 +189,7 @@ where
     {
         let handle = self.iface_table.register_interface(now, config)?;
 
-        self.request_queue.queue(
+        let _ = self.request_queue.queue(
             &self.iface_table,
             &self.neighbor_table,
             RequestTarget::Multicast(handle),

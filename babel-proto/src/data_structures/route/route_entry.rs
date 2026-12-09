@@ -76,7 +76,12 @@ pub struct Route<A: AddressExt> {
     ///
     /// [Section 3.8.2.3](https://datatracker.ietf.org/doc/html/rfc8966#name-preventing-routes-from-expiring)
     /// asks for one unicast Route Request shortly before a selected route expires. This keeps it
-    /// to one per expiry cycle; an update that resets the timer clears it.
+    /// to one per expiry cycle; an update that resets the timer clears it. It is only set once the
+    /// request is actually queued, so a request the queue had no room for is asked for again.
+    ///
+    /// The request is not retried within the cycle. The RFC asks for a single request, and
+    /// babeld's `expire_routes` does not retry either: its `route_old` request branch is preceded
+    /// by a flush of every `route_old` route, so it is never reached.
     pub(crate) refresh_requested: bool,
 }
 

@@ -9,7 +9,6 @@ use crate::data_types::seqno::SeqNo;
 use crate::data_types::{Address, Interval};
 use crate::extension::address::AddressExt;
 use crate::metric::Metric;
-use crate::router::config::DEFAULT_ROUTE_REFRESH_POINT;
 use crate::utils::storage::{InsertError, InternallyKeyed, Table};
 use crate::utils::{DurationMultiplier, Instant, ManagedSlice};
 
@@ -18,12 +17,44 @@ pub const METRIC_DIFFERENCE_THRESHOLD: Metric = Metric::from_raw(100);
 
 /// How far a selected route's metric has to rise from a finite value before this router
 /// multicasts a Route Request for its destination on every interface, looking for a better
-/// alternative.
+/// alternative, when the rise also changed the route's source or made it unreachable.
 ///
 /// The RFC leaves this to the implementation
 /// ([Section 3.8.2](https://datatracker.ietf.org/doc/html/rfc8966#name-sending-requests): a node
-/// "MAY send a request at any time"). The value is babeld's, from `send_triggered_update`.
+/// "MAY send a request at any time"). The value is babeld's, from `send_triggered_update`. See
+/// [`metric_rise_requests_route`] for how it combines with
+/// [`ROUTE_REQUEST_SAME_SOURCE_METRIC_INCREASE`].
 pub const ROUTE_REQUEST_METRIC_INCREASE: u16 = 288;
+
+/// How far a selected route's metric has to rise, with the same source and staying finite, before
+/// this router multicasts a Route Request for its destination.
+///
+/// babeld's `send_triggered_update` returns early for such a change below 384 ("Don't fret about
+/// trivialities") before it reaches the [`ROUTE_REQUEST_METRIC_INCREASE`] check, so this is the
+/// threshold babeld effectively applies.
+pub const ROUTE_REQUEST_SAME_SOURCE_METRIC_INCREASE: u16 = 384;
+
+/// Whether the selected route's metric moving from `old` to `new` is worth a multicast Route
+/// Request for its destination on every interface, following babeld's `send_triggered_update`.
+///
+/// The old metric has to be finite, and the rise at least [`ROUTE_REQUEST_METRIC_INCREASE`]. When
+/// the source stayed the same and the new metric is still finite, babeld only gets as far as the
+/// request once the rise reaches [`ROUTE_REQUEST_SAME_SOURCE_METRIC_INCREASE`].
+///
+/// babeld also gets that far for a smaller same-source rise while a seqno request for the route is
+/// unsatisfied. That case is not reproduced here.
+pub(crate) fn metric_rise_requests_route(old: Metric, new: Metric, source_changed: bool) -> bool {
+    if !old.is_finite() {
+        return false;
+    }
+    let rise = u32::from(new.raw()).saturating_sub(u32::from(old.raw()));
+    if rise < u32::from(ROUTE_REQUEST_METRIC_INCREASE) {
+        return false;
+    }
+    source_changed
+        || !new.is_finite()
+        || rise >= u32::from(ROUTE_REQUEST_SAME_SOURCE_METRIC_INCREASE)
+}
 
 /// Route table as defined in
 /// [Section 3.2.6](https://datatracker.ietf.org/doc/html/rfc8966#name-the-route-table)
@@ -56,14 +87,18 @@ where
     /// While interfaces are generally well known at compile time, the number of routes this
     /// Babel speaker might see is specific to its deployment. So it is important to right size
     /// this number for your specfic deployment or do what you can to enable the alloc feature.
-    pub(crate) fn new_with_storage<T>(storage: T, route_expiry: DurationMultiplier) -> Self
+    pub(crate) fn new_with_storage<T>(
+        storage: T,
+        route_expiry: DurationMultiplier,
+        route_refresh_point: DurationMultiplier,
+    ) -> Self
     where
         T: Into<ManagedSlice<'storage, Option<Route<A>>>>,
     {
         Self {
             inner: Table::new(storage),
             route_expiry_time: route_expiry,
-            route_refresh_point: DEFAULT_ROUTE_REFRESH_POINT,
+            route_refresh_point,
             smoothing_multiple: DEFAULT_SMOOTHING_MULTIPLE,
         }
     }
@@ -114,11 +149,13 @@ where
     /// Recomputes the metric of every route `neighbour` advertised, and queues a triggered update
     /// for any of them still holding a destination whose metric moved significantly.
     ///
-    /// A selected route whose metric rose by [`ROUTE_REQUEST_METRIC_INCREASE`] or more from a
-    /// finite value also queues a multicast Route Request for its destination on every interface,
-    /// so a better alternative is found quickly. This covers both a link cost going up and the
-    /// neighbour advertising a worse metric: an update only stores the advertised metric, and the
-    /// computed one is brought up to date here.
+    /// A selected route whose metric rose far enough (see [`metric_rise_requests_route`]) also
+    /// queues a multicast Route Request for its destination on every interface, so a better
+    /// alternative is found quickly. This covers a link cost going up and a *feasible* update
+    /// carrying a worse metric from the same source: an update only stores the advertised metric,
+    /// and the computed one is brought up to date here. An unfeasible worse update on the selected
+    /// route, and an update that changes its source, never reach this check with the old metric
+    /// to compare against, so `handle_update` makes that check itself.
     ///
     /// `interfaces` and `neighbours` are only there for that queueing — a triggered update goes to
     /// every neighbour on every interface, not just the one whose link cost moved.
@@ -163,9 +200,7 @@ where
             }
 
             if route.selected
-                && old_computed.is_finite()
-                && u32::from(route.computed_metric().raw())
-                    >= u32::from(old_computed.raw()) + u32::from(ROUTE_REQUEST_METRIC_INCREASE)
+                && metric_rise_requests_route(old_computed, *route.computed_metric(), false)
             {
                 request_queue.queue_on_all_interfaces(
                     interfaces,

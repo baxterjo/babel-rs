@@ -67,9 +67,14 @@ impl<T> MaybeDefmt for T {}
 /// * `PS`: Maximum number of pending seqno requests.
 /// * `OR`: Maximum number of routes that will be advertised by this router.
 /// * `RQ`: Maximum number of outgoing route requests waiting to be sent. Each interface asks for a
-///   full table dump when it is registered, and each selected route asks its neighbour for a
-///   refresh shortly before it expires, so `I` plus the expected number of selected routes is a
-///   reasonable size. A request that does not fit is dropped.
+///   full table dump when it is registered (`I`), and each selected route asks its neighbour for a
+///   refresh shortly before it expires (up to `R`). A selected route whose metric rises sharply
+///   also asks on every interface: one entry per interface, or one per neighbour on an interface
+///   that prefers unicast, so up to `I + N` per route, and a link cost jump on one neighbour does
+///   this for every route through it at once. The worst case is therefore about `I + R * (1 + I +
+///   N)`. Requests leave the queue at the next poll, so a smaller queue only loses requests in a
+///   burst: a rise request that does not fit is dropped, and a refresh that does not fit is asked
+///   for again on a later poll.
 pub struct BabelMemoryPool<
     A: AddressExt,
     const I: usize,

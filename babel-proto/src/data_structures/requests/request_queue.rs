@@ -12,9 +12,10 @@ use crate::utils::{InternallyKeyed, ManagedSlice};
 /// The requests this router owes its neighbours, keyed by (target, kind).
 ///
 /// This is the sending half of [Section 3.8.2](https://datatracker.ietf.org/doc/html/rfc8966#name-sending-requests).
-/// Requests are urgent: nothing here waits on a timer, so the queue never contributes to the
-/// router's next wake-up. Every entry is written at the next poll of its interface and then
-/// dropped.
+/// Requests are urgent: nothing here waits on a timer. Every entry is written at the next poll of
+/// its interface and then dropped, and while any entry is waiting the router asks to be polled
+/// again straight away ([`Self::has_pending`]), so a poll scoped to another interface does not
+/// leave it sitting until an unrelated timer fires.
 #[derive(Debug)]
 pub(crate) struct RequestQueue<'storage, A: AddressExt> {
     pub(crate) inner: Table<'storage, Option<OutgoingRequest<A>>>,
@@ -30,42 +31,38 @@ impl<'storage, A: AddressExt> RequestQueue<'storage, A> {
         }
     }
 
-    /// Queues `kind` to `target`.
+    /// Queues `kind` to `target`, and reports whether it is now owed.
     ///
     /// A multicast request on an interface that prefers unicast is queued as one unicast copy per
     /// neighbour on that interface instead — babeld's `IF_UNICAST` branch of `send_request`. With
-    /// no neighbours there, that is nothing at all. A multicast request for an interface that is
-    /// not registered is dropped.
+    /// no neighbours there, that is nothing at all, which counts as owed. A multicast request for
+    /// an interface that is not registered is dropped.
     ///
-    /// A request already queued for the same target is not queued twice, and a request that does
-    /// not fit is dropped: whatever asked for it will ask again.
+    /// A request already queued for the same target is not queued twice, and counts as owed. A
+    /// request that does not fit is dropped, and `false` is returned: a caller that has to make
+    /// sure the request goes out keeps its own state and asks again on a later poll.
+    #[must_use = "a request that does not fit the queue is dropped"]
     pub(crate) fn queue(
         &mut self,
         interfaces: &InterfaceTable<A>,
         neighbours: &NeighbourTable<A>,
         target: RequestTarget<A>,
         kind: RequestKind<A>,
-    ) {
-        if let RequestTarget::Multicast(handle) = target {
-            let Some(interface) = interfaces.inner.get_by_key(&handle) else {
-                b_debug!("Request for unknown interface dropped - {:?}", handle);
-                return;
-            };
-            if interface.prefer_ucast {
-                for neighbour in neighbours.neighbours_for_iface(&handle) {
-                    self.insert(OutgoingRequest {
-                        target: RequestTarget::Unicast(neighbour.key()),
-                        kind,
-                    });
-                }
-                return;
+    ) -> bool {
+        match target {
+            RequestTarget::Multicast(handle) => {
+                let Some(interface) = interfaces.inner.get_by_key(&handle) else {
+                    b_debug!("Request for unknown interface dropped - {:?}", handle);
+                    return false;
+                };
+                self.queue_multicast(interface, neighbours, kind)
             }
+            RequestTarget::Unicast(_) => self.insert(OutgoingRequest { target, kind }),
         }
-
-        self.insert(OutgoingRequest { target, kind });
     }
 
-    /// Queues `kind` as a multicast request on every interface.
+    /// Queues `kind` as a multicast request on every interface, best effort: a copy that does not
+    /// fit is dropped.
     pub(crate) fn queue_on_all_interfaces(
         &mut self,
         interfaces: &InterfaceTable<A>,
@@ -73,22 +70,48 @@ impl<'storage, A: AddressExt> RequestQueue<'storage, A> {
         kind: RequestKind<A>,
     ) {
         for interface in interfaces.iter() {
-            self.queue(
-                interfaces,
-                neighbours,
-                RequestTarget::Multicast(interface.key()),
-                kind,
-            );
+            // Best effort: nothing retries these, see the method docs.
+            let _ = self.queue_multicast(interface, neighbours, kind);
         }
     }
 
-    fn insert(&mut self, request: OutgoingRequest<A>) {
+    /// [`Self::queue`] for a multicast request on an interface the caller already holds.
+    fn queue_multicast(
+        &mut self,
+        interface: &Interface<A>,
+        neighbours: &NeighbourTable<A>,
+        kind: RequestKind<A>,
+    ) -> bool {
+        if !interface.prefer_ucast {
+            return self.insert(OutgoingRequest {
+                target: RequestTarget::Multicast(interface.key()),
+                kind,
+            });
+        }
+
+        let mut owed = true;
+        for neighbour in neighbours.neighbours_for_iface(interface.handle()) {
+            owed &= self.insert(OutgoingRequest {
+                target: RequestTarget::Unicast(neighbour.key()),
+                kind,
+            });
+        }
+        owed
+    }
+
+    /// Whether any request is waiting to be written.
+    pub(crate) fn has_pending(&self) -> bool {
+        self.inner.iter().next().is_some()
+    }
+
+    fn insert(&mut self, request: OutgoingRequest<A>) -> bool {
         match self.inner.insert(request) {
-            Ok(()) => {}
+            Ok(()) => true,
             // The same request is already waiting to go out, and one copy answers both.
-            Err(InsertError::Duplicate(_)) => {}
+            Err(InsertError::Duplicate(_)) => true,
             Err(InsertError::Full(request)) => {
                 b_debug!("Request queue is full, dropping {:?}", request.key());
+                false
             }
         }
     }
@@ -310,11 +333,23 @@ mod test {
         poll_seeded(queue, &iface, DestAddr::default())
     }
 
+    /// Queues `kind` to `target`, which every test here expects to fit.
+    fn queue_ok(
+        queue: &mut Queue,
+        interfaces: &Interfaces,
+        neighbours: &Neighbours,
+        target: RequestTarget<NoExtension>,
+        kind: RequestKind<NoExtension>,
+    ) {
+        assert!(queue.queue(interfaces, neighbours, target, kind), "queued");
+    }
+
     #[test]
     fn a_wildcard_request_is_ae_0_plen_0() {
         let (interfaces, neighbours) = tables(false);
         let mut queue = Queue::new_with_storage(Vec::new());
-        queue.queue(
+        queue_ok(
+            &mut queue,
             &interfaces,
             &neighbours,
             RequestTarget::Multicast(handle(IFACE_1)),
@@ -353,7 +388,8 @@ mod test {
         for (destination, ae, prefix) in cases {
             let (interfaces, neighbours) = tables(false);
             let mut queue = Queue::new_with_storage(Vec::new());
-            queue.queue(
+            queue_ok(
+                &mut queue,
                 &interfaces,
                 &neighbours,
                 RequestTarget::Multicast(handle(IFACE_1)),
@@ -375,7 +411,8 @@ mod test {
         let (interfaces, neighbours) = tables(false);
         let mut queue = Queue::new_with_storage(Vec::new());
         for _ in 0..2 {
-            queue.queue(
+            queue_ok(
+                &mut queue,
                 &interfaces,
                 &neighbours,
                 RequestTarget::Multicast(handle(IFACE_1)),
@@ -391,7 +428,8 @@ mod test {
     fn prefer_ucast_expands_a_multicast_request_per_neighbour() {
         let (interfaces, neighbours) = tables(true);
         let mut queue = Queue::new_with_storage(Vec::new());
-        queue.queue(
+        queue_ok(
+            &mut queue,
             &interfaces,
             &neighbours,
             RequestTarget::Multicast(handle(IFACE_1)),
@@ -413,7 +451,8 @@ mod test {
         let (interfaces, neighbours) = tables(false);
         let mut queue = Queue::new_with_storage(Vec::new());
         for addr in [NEIGHBOUR_1, NEIGHBOUR_2] {
-            queue.queue(
+            queue_ok(
+                &mut queue,
                 &interfaces,
                 &neighbours,
                 RequestTarget::Unicast(nbr(IFACE_1, addr)),
@@ -436,7 +475,8 @@ mod test {
     fn a_request_does_not_join_a_packet_claimed_elsewhere() {
         let (interfaces, neighbours) = tables(false);
         let mut queue = Queue::new_with_storage(Vec::new());
-        queue.queue(
+        queue_ok(
+            &mut queue,
             &interfaces,
             &neighbours,
             RequestTarget::Unicast(nbr(IFACE_1, NEIGHBOUR_1)),
@@ -456,7 +496,8 @@ mod test {
     fn a_poll_for_another_interface_leaves_the_request_queued() {
         let (interfaces, neighbours) = tables(false);
         let mut queue = Queue::new_with_storage(Vec::new());
-        queue.queue(
+        queue_ok(
+            &mut queue,
             &interfaces,
             &neighbours,
             RequestTarget::Multicast(handle(IFACE_1)),
@@ -491,5 +532,59 @@ mod test {
         let mut queue = RequestQueue::new_with_storage(&mut storage[..]);
         queue.queue_on_all_interfaces(&interfaces, &neighbours, RequestKind::Route(None));
         assert_eq!(queue.inner.iter().count(), 1);
+    }
+
+    /// A caller that has to make sure its request goes out, like the refresh of a route about to
+    /// expire, needs to know the request was dropped so it can ask again.
+    #[test]
+    fn queue_reports_whether_the_request_is_owed() {
+        let (interfaces, neighbours) = tables(false);
+        let mut storage: [Option<OutgoingRequest<NoExtension>>; 1] = [None];
+        let mut queue = RequestQueue::new_with_storage(&mut storage[..]);
+        let refresh = RequestTarget::Unicast(nbr(IFACE_1, NEIGHBOUR_1));
+        let kind = RequestKind::Route(None);
+
+        assert!(queue.queue(&interfaces, &neighbours, refresh, kind));
+        assert!(
+            queue.queue(&interfaces, &neighbours, refresh, kind),
+            "a duplicate is already owed"
+        );
+        assert!(
+            !queue.queue(
+                &interfaces,
+                &neighbours,
+                RequestTarget::Unicast(nbr(IFACE_1, NEIGHBOUR_2)),
+                kind,
+            ),
+            "a full queue drops the request"
+        );
+        assert!(
+            !queue.queue(
+                &interfaces,
+                &neighbours,
+                RequestTarget::Multicast(handle("eth9")),
+                kind,
+            ),
+            "an unknown interface drops the request"
+        );
+    }
+
+    #[test]
+    fn has_pending_tracks_the_queue() {
+        let (interfaces, neighbours) = tables(false);
+        let mut queue = Queue::new_with_storage(Vec::new());
+        assert!(!queue.has_pending());
+
+        queue_ok(
+            &mut queue,
+            &interfaces,
+            &neighbours,
+            RequestTarget::Multicast(handle(IFACE_1)),
+            RequestKind::Route(None),
+        );
+        assert!(queue.has_pending());
+
+        poll(&mut queue, &interfaces, IFACE_1);
+        assert!(!queue.has_pending());
     }
 }

@@ -261,6 +261,13 @@ where
             }
         }
 
+        // A request still waiting here is owed on an interface this poll was scoped away from (an
+        // unscoped poll that wrote nothing has room for every request). Requests are urgent, so
+        // ask to be polled again now rather than when some unrelated timer fires.
+        if self.request_queue.has_pending() {
+            next_poll = Duration::ZERO;
+        }
+
         // Ideally this is dead code. But this is a backstop if the logic of output polling changes
         // above.
         if next_poll == Duration::MAX {
@@ -321,33 +328,10 @@ where
         });
 
         // Check for expired routes.
-        let refresh_point = self.route_table.route_refresh_point;
         self.route_table.inner.retain_mut(|route| {
             // Check if there is time remaining in the route.
             if let Some(remaining) = route.expiry.time_remaining(now) {
                 next_poll = Some(next_poll.map_or(remaining, |cur| cur.min(remaining)));
-
-                // 3.8.2.3: a selected route whose updates are being lost asks the neighbour that
-                // advertised it for a refresh shortly before it expires, once per expiry cycle.
-                if route.selected
-                    && route.advertised_metric().is_finite()
-                    && !route.refresh_requested
-                {
-                    let threshold = route.refresh_threshold(refresh_point);
-                    if remaining <= threshold {
-                        self.request_queue.queue(
-                            &self.iface_table,
-                            &self.neighbor_table,
-                            RequestTarget::Unicast(*route.neighbour()),
-                            RequestKind::Route(Some(*route.destination())),
-                        );
-                        route.refresh_requested = true;
-                    } else {
-                        // Wake at the refresh point rather than sleeping until expiry.
-                        let until = remaining - threshold;
-                        next_poll = Some(next_poll.map_or(until, |cur| cur.min(until)));
-                    }
-                }
                 true
             } else if route.advertised_metric() != &Metric::INFINITY {
                 // If the route has expired and the advertised metric is not yet infinity, retract
@@ -381,6 +365,33 @@ where
         if self.route_selection_due {
             self.select_routes(now);
             self.route_selection_due = false;
+        }
+
+        // 3.8.2.3: a selected route whose updates are being lost asks the neighbour that advertised
+        // it for a refresh shortly before it expires, once per expiry cycle. This runs after route
+        // selection so that a route selected in this very tick gets its request, or its wake-up.
+        let refresh_point = self.route_table.route_refresh_point;
+        for route in self.route_table.inner.iter_mut().filter(|route| {
+            route.selected && route.advertised_metric().is_finite() && !route.refresh_requested
+        }) {
+            let Some(remaining) = route.expiry.time_remaining(now) else {
+                continue;
+            };
+            let threshold = route.refresh_threshold(refresh_point);
+            if remaining <= threshold {
+                // A request the queue had no room for is asked for again on the next poll, which
+                // comes straight away while the queue still holds requests.
+                route.refresh_requested = self.request_queue.queue(
+                    &self.iface_table,
+                    &self.neighbor_table,
+                    RequestTarget::Unicast(*route.neighbour()),
+                    RequestKind::Route(Some(*route.destination())),
+                );
+            } else {
+                // Wake at the refresh point rather than sleeping until expiry.
+                let until = remaining - threshold;
+                next_poll = Some(next_poll.map_or(until, |cur| cur.min(until)));
+            }
         }
 
         // Check for periodic updates
@@ -1355,6 +1366,44 @@ mod test {
             // The IHU was never written, so it is still owed on the next poll.
             let transmit = expect_transmit(r.poll_output(t0).expect("poll should succeed"));
             assert_eq!(tlv_types(&transmit.contents), vec![IhuSlice::TYPE_ID]);
+        }
+
+        /// A request owed on another interface is urgent, so a poll scoped away from it asks to be
+        /// polled again straight away rather than reporting the next unrelated timer.
+        #[test]
+        fn a_request_owed_on_another_interface_asks_for_an_immediate_poll() {
+            let mut r = router("node_1");
+            let t0 = Instant::from_secs(0);
+            let iface_a = drained_iface(&mut r, t0, "iface_a", NODE_ADDR);
+            let iface_b = drained_iface(&mut r, t0, "iface_b", NEIGHBOUR_2_ADDR);
+            assert!(r.request_queue.queue(
+                &r.iface_table,
+                &r.neighbor_table,
+                RequestTarget::Multicast(iface_a),
+                RequestKind::Route(None),
+            ));
+
+            let wait = expect_set_timer(
+                r.poll_output_for_iface(t0, iface_b)
+                    .expect("poll should succeed"),
+            );
+            assert_eq!(wait, Duration::ZERO);
+
+            let transmit = expect_transmit(
+                r.poll_output_for_iface(t0, iface_a)
+                    .expect("poll should succeed"),
+            );
+            assert_eq!(
+                tlv_types(&transmit.contents),
+                vec![RouteRequestSlice::TYPE_ID]
+            );
+
+            // Nothing is owed any more, so the wake-up is a real timer again.
+            let wait = expect_set_timer(
+                r.poll_output_for_iface(t0, iface_b)
+                    .expect("poll should succeed"),
+            );
+            assert!(wait > Duration::ZERO);
         }
 
         /// Scoping a poll to a handle that was never registered matches no interface. Answering
