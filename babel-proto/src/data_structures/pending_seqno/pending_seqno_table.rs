@@ -159,13 +159,8 @@ where
                 continue;
             }
 
-            let ae = request.prefix().encoding();
-            // The Prefix field is Plen/8 rounded upwards octets, less the ones the encoding
-            // implies, and is never compressed.
-            let wire = request.prefix().as_wire();
-            let len = usize::from(request.prefix_len().div_ceil(8))
-                .saturating_sub(ae.implied_prefix_octets())
-                .min(wire.len());
+            let (ae, prefix) =
+                RouteDestination::request_prefix_of(request.prefix(), *request.prefix_len());
 
             b_debug!(
                 "[SEND] SeqnoRequest - iface: {:?}, dest: {:?} - prefix: {:?}, plen: {}, seqno: \
@@ -186,7 +181,7 @@ where
                     *request.seqno(),
                     *request.hop_count(),
                     *request.router_id(),
-                    &wire[..len],
+                    prefix,
                 )?
                 .finish_tlv()?;
 

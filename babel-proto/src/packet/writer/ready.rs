@@ -359,13 +359,14 @@ impl<'a> PacketWriterStep<'a, Ready> {
     /// [4.6.10](https://datatracker.ietf.org/doc/html/rfc8966#name-route-request) makes the field
     /// `Plen/8` rounded upwards — less the octets the encoding implies, as everywhere else — and
     /// forbids address compression, so there is no Omitted field to state.
+    /// [`RouteDestination::request_prefix`] produces a matching `ae` and `prefix`; a wildcard
+    /// request is AE 0, Plen 0 and an empty prefix.
     ///
-    /// Nothing in the router asks for routes yet; only the receiving half of
-    /// [Section 3.8.1.1](https://datatracker.ietf.org/doc/html/rfc8966#name-route-requests) is
-    /// implemented. This exists so the tests for that half can frame a request with the same
-    /// writer every other packet goes through rather than a second, test-only encoder that can
-    /// drift from it. Drop the `cfg` when the router learns to send one.
-    #[cfg(test)]
+    /// The router's outgoing request queue sends these
+    /// ([Section 3.8.2](https://datatracker.ietf.org/doc/html/rfc8966#name-sending-requests)), and
+    /// the tests for the receiving half frame their requests with it too.
+    ///
+    /// [`RouteDestination::request_prefix`]: crate::data_types::destination::RouteDestination::request_prefix
     pub(crate) fn write_route_request(
         self,
         ae: u8,

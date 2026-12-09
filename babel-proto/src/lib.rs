@@ -5,6 +5,7 @@ use crate::data_structures::interface::Interface;
 use crate::data_structures::neighbour::Neighbour;
 use crate::data_structures::originated_route::originated_route_entry::OriginatedRoute;
 use crate::data_structures::pending_seqno::pending_seqno_entry::SeqnoRequest;
+use crate::data_structures::requests::OutgoingRequest;
 use crate::data_structures::route::Route;
 use crate::data_structures::source::Source;
 use crate::data_structures::updates::Update;
@@ -65,6 +66,10 @@ impl<T> MaybeDefmt for T {}
 /// * `S`: Maximum number of sources
 /// * `PS`: Maximum number of pending seqno requests.
 /// * `OR`: Maximum number of routes that will be advertised by this router.
+/// * `RQ`: Maximum number of outgoing route requests waiting to be sent. Each interface asks for a
+///   full table dump when it is registered, and each selected route asks its neighbour for a
+///   refresh shortly before it expires, so `I` plus the expected number of selected routes is a
+///   reasonable size. A request that does not fit is dropped.
 pub struct BabelMemoryPool<
     A: AddressExt,
     const I: usize,
@@ -73,6 +78,7 @@ pub struct BabelMemoryPool<
     const S: usize,
     const PS: usize,
     const OR: usize,
+    const RQ: usize,
 > {
     interface_table: [Option<Interface<A>>; I],
     neighbour_table: [Option<Neighbour<A>>; N],
@@ -82,6 +88,7 @@ pub struct BabelMemoryPool<
     /// The maximum possible number of updates is the maximum routes * maximum neighbours.
     update_queue: [[Option<Update<A>>; N]; R],
     originated_routes: [Option<OriginatedRoute<A>>; OR],
+    request_queue: [Option<OutgoingRequest<A>>; RQ],
 }
 
 pub struct BorrowedMemoryPool<'storage, A: AddressExt> {
@@ -92,6 +99,7 @@ pub struct BorrowedMemoryPool<'storage, A: AddressExt> {
     pub(crate) pending_seqno_table: &'storage mut [Option<SeqnoRequest<A>>],
     pub(crate) update_queue: &'storage mut [Option<Update<A>>],
     pub(crate) originated_routes: &'storage mut [Option<OriginatedRoute<A>>],
+    pub(crate) request_queue: &'storage mut [Option<OutgoingRequest<A>>],
 }
 
 impl<
@@ -102,7 +110,8 @@ impl<
     const S: usize,
     const PS: usize,
     const OR: usize,
-> Default for BabelMemoryPool<A, I, N, R, S, PS, OR>
+    const RQ: usize,
+> Default for BabelMemoryPool<A, I, N, R, S, PS, OR, RQ>
 {
     fn default() -> Self {
         Self::new()
@@ -117,7 +126,8 @@ impl<
     const S: usize,
     const PS: usize,
     const OR: usize,
-> BabelMemoryPool<A, I, N, R, S, PS, OR>
+    const RQ: usize,
+> BabelMemoryPool<A, I, N, R, S, PS, OR, RQ>
 {
     pub const fn new() -> Self {
         Self {
@@ -128,6 +138,7 @@ impl<
             pending_seqno_table: [const { None }; PS],
             update_queue: [[const { None }; N]; R],
             originated_routes: [const { None }; OR],
+            request_queue: [const { None }; RQ],
         }
     }
 
@@ -140,6 +151,7 @@ impl<
             pending_seqno_table: &mut self.pending_seqno_table,
             update_queue: self.update_queue.as_flattened_mut(),
             originated_routes: &mut self.originated_routes,
+            request_queue: &mut self.request_queue,
         }
     }
 }

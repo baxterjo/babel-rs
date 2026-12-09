@@ -1,5 +1,6 @@
 use crate::data_types::Address;
 use crate::data_types::address::AddressError;
+use crate::data_types::address_encoding::AddressEncoding;
 use crate::extension::address::AddressExt;
 use crate::packet::parser::MAX_ADDRESS_LEN;
 
@@ -34,6 +35,30 @@ impl<A: AddressExt> RouteDestination<A> {
 
     pub(crate) fn prefix_len(&self) -> &u8 {
         &self.prefix_len
+    }
+
+    /// The AE and Prefix field a Route Request or Seqno Request for this destination carries.
+    ///
+    /// RFC 8966 [4.6.10](https://datatracker.ietf.org/doc/html/rfc8966#name-route-request) and
+    /// [4.6.11](https://datatracker.ietf.org/doc/html/rfc8966#name-seqno-request) encode the
+    /// prefix the same way: `Plen/8` rounded upwards octets, less the ones the encoding implies,
+    /// and never compressed.
+    pub(crate) fn request_prefix(&self) -> (AddressEncoding<A::Encoding>, &[u8]) {
+        Self::request_prefix_of(&self.prefix, self.prefix_len)
+    }
+
+    /// [`Self::request_prefix`] for a prefix and length that are not held as a
+    /// [`RouteDestination`].
+    pub(crate) fn request_prefix_of(
+        prefix: &Address<A>,
+        prefix_len: u8,
+    ) -> (AddressEncoding<A::Encoding>, &[u8]) {
+        let ae = prefix.encoding();
+        let wire = prefix.as_wire();
+        let len = usize::from(prefix_len.div_ceil(8))
+            .saturating_sub(ae.implied_prefix_octets())
+            .min(wire.len());
+        (ae, &wire[..len])
     }
 
     pub(crate) fn contains(&self, other: &Self) -> bool {

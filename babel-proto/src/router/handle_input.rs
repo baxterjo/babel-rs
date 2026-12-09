@@ -560,6 +560,8 @@ where
                     // suggested values).
                     // ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
                     route.expiry = expiry;
+                    // A fresh expiry cycle gets its own refresh request (3.8.2.3).
+                    route.refresh_requested = false;
 
                     // ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
                     // If the update is unfeasible, then the (now unfeasible) entry MUST be
@@ -7304,6 +7306,370 @@ mod test {
                     .collect::<Vec<_>>(),
                 alloc::vec![Some(nbr_idx(iface, NEIGHBOUR_3_ADDR))],
             );
+        }
+    }
+
+    //  ___ ___ _  _ ___ ___ _  _  ___   ___ ___ ___  _   _ ___ ___ _____ ___
+    // / __| __| \| |   \_ _| \| |/ __| | _ \ __/ _ \| | | | __/ __|_   _/ __|
+    // \__ \ _|| .` | |) | || .` | (_ | |   / _| (_) | |_| | _|\__ \ | | \__ \
+    // |___/___|_|\_|___/___|_|\_|\___| |_|_\___\__\_\\___/|___|___/ |_| |___/
+
+    /// The route requests this router sends of its own accord
+    /// ([Section 3.8.2](https://datatracker.ietf.org/doc/html/rfc8966#name-sending-requests)).
+    mod sending_route_requests {
+        use super::*;
+        use crate::data_structures::requests::{OutgoingRequest, RequestKind, RequestTarget};
+        use crate::data_structures::route::route_table::ROUTE_REQUEST_METRIC_INCREASE;
+        use crate::output::{Output, TransmitDestination};
+        use crate::packet::packet_slice::PacketSlice;
+        use crate::packet::tlv::Tlv;
+        use crate::router::config::DEFAULT_ROUTE_REFRESH_POINT;
+        use crate::utils::DurationMultiplier;
+
+        /// Hello and IHU interval for the neighbours here, long enough that neither their link
+        /// nor their IHU lapses over the several route hold times a test steps through.
+        const LONG_INTERVAL_CENTIS: u16 = 60000;
+
+        /// The metric the routes below are advertised at before a test moves them.
+        const SETTLED_METRIC: u16 = 500;
+
+        /// Hold time of a route advertised at [`UPDATE_INTERVAL_CENTIS`].
+        fn hold() -> Duration {
+            expected_expiry(UPDATE_INTERVAL_CENTIS)
+        }
+
+        /// The point in a route's expiry cycle where it asks for a refresh by default: 7/8 of the
+        /// hold time.
+        fn refresh_point() -> Duration {
+            hold() * DEFAULT_ROUTE_REFRESH_POINT
+        }
+
+        /// Like [`established_neighbour`], but on intervals that outlast the test.
+        fn long_lived_neighbour(
+            r: &mut BabelRouter<'static>,
+            now: Instant,
+            iface: InterfaceHandle,
+            addr: Ipv6Addr,
+        ) {
+            for seqno in 0..2 {
+                let pkt = PacketBuilder::new()
+                    .hello(seqno, LONG_INTERVAL_CENTIS)
+                    .build();
+                r.handle_input(
+                    now,
+                    receive(iface, addr, ReceiveDestination::Multicast, &pkt),
+                )
+                .expect("hello should be handled");
+            }
+            let pkt = PacketBuilder::new()
+                .ihu(LINK_COST, LONG_INTERVAL_CENTIS, NODE_ADDR)
+                .build();
+            r.handle_input(
+                now,
+                receive(iface, addr, ReceiveDestination::Multicast, &pkt),
+            )
+            .expect("ihu should be handled");
+        }
+
+        /// An interface with two long-lived neighbours on it and nothing queued.
+        fn setup(r: &mut BabelRouter<'static>, now: Instant) -> InterfaceHandle {
+            let iface = drained_iface(r, now, "iface_1");
+            for addr in [NEIGHBOUR_1_ADDR, NEIGHBOUR_2_ADDR] {
+                long_lived_neighbour(r, now, iface, addr);
+            }
+            iface
+        }
+
+        fn advertise(
+            r: &mut BabelRouter<'static>,
+            now: Instant,
+            iface: InterfaceHandle,
+            from: Ipv6Addr,
+            metric: u16,
+        ) {
+            send_updates(
+                r,
+                now,
+                iface,
+                from,
+                ORIGIN_1,
+                &[UpdateTlv::v6(PLEN, &PREFIX_A_WIRE, metric)],
+            );
+        }
+
+        fn queued(r: &BabelRouter<'static>) -> Vec<OutgoingRequest<NoExtension>> {
+            r.request_queue.inner.iter().copied().collect()
+        }
+
+        fn queued_keys(
+            r: &BabelRouter<'static>,
+        ) -> Vec<(RequestTarget<NoExtension>, RequestKind<NoExtension>)> {
+            queued(r).iter().map(|req| req.key()).collect()
+        }
+
+        fn refresh_of(
+            iface: InterfaceHandle,
+            from: Ipv6Addr,
+        ) -> (RequestTarget<NoExtension>, RequestKind<NoExtension>) {
+            (
+                RequestTarget::Unicast(nbr_idx(iface, from)),
+                RequestKind::Route(Some(dest(PREFIX_A, PLEN))),
+            )
+        }
+
+        /// Polls until the router has nothing left to send at `now`, and returns every Route
+        /// Request it sent as `(destination, ae, plen, prefix)`.
+        fn sent_route_requests(
+            r: &mut BabelRouter<'static>,
+            now: Instant,
+        ) -> Vec<(TransmitDestination<NoExtension>, u8, u8, Vec<u8>)> {
+            let mut sent = Vec::new();
+            while let Output::Transmit(transmit) = r.poll_output(now).expect("poll should succeed")
+            {
+                let packet = PacketSlice::from_slice(&transmit.contents).expect("packet parses");
+                for tlv in packet.body_reader() {
+                    if let Tlv::RouteRequest(req) = tlv {
+                        sent.push((
+                            transmit.destination,
+                            req.ae(),
+                            req.plen(),
+                            req.prefix(0).expect("prefix fits").to_vec(),
+                        ));
+                    }
+                }
+            }
+            sent
+        }
+
+        // 3.8.2.3: preventing routes from expiring.
+
+        #[test]
+        fn a_selected_route_asks_its_neighbour_for_a_refresh_shortly_before_expiry() {
+            let mut r = router("node_1");
+            let t0 = Instant::from_secs(0);
+            let iface = setup(&mut r, t0);
+            advertise(&mut r, t0, iface, NEIGHBOUR_1_ADDR, SETTLED_METRIC);
+            assert!(is_selected(&mut r, iface, NEIGHBOUR_1_ADDR, PREFIX_A, PLEN));
+
+            tick(&mut r, t0 + refresh_point() - Duration::from_millis(10));
+            assert!(queued(&r).is_empty(), "too early to ask");
+
+            let at = t0 + refresh_point() + Duration::from_millis(10);
+            assert_eq!(
+                sent_route_requests(&mut r, at),
+                alloc::vec![(
+                    TransmitDestination::Unicast(NEIGHBOUR_1_ADDR.into()),
+                    2,
+                    PLEN,
+                    PREFIX_A_WIRE.to_vec(),
+                )],
+                "one unicast request, to the neighbour that advertised the route"
+            );
+
+            // The route has not expired yet, and it has already asked once this cycle.
+            let later = t0 + hold() - Duration::from_millis(10);
+            assert!(sent_route_requests(&mut r, later).is_empty());
+        }
+
+        #[test]
+        fn a_fresh_update_rearms_the_refresh_request() {
+            let mut r = router("node_1");
+            let t0 = Instant::from_secs(0);
+            let iface = setup(&mut r, t0);
+            advertise(&mut r, t0, iface, NEIGHBOUR_1_ADDR, SETTLED_METRIC);
+
+            let t1 = t0 + refresh_point() + Duration::from_millis(10);
+            tick(&mut r, t1);
+            assert_eq!(queued_keys(&r), [refresh_of(iface, NEIGHBOUR_1_ADDR)]);
+            r.request_queue.inner.retain(|_| false);
+
+            // The neighbour answers, which starts a new expiry cycle.
+            advertise(&mut r, t1, iface, NEIGHBOUR_1_ADDR, SETTLED_METRIC);
+            assert!(queued(&r).is_empty());
+
+            tick(&mut r, t1 + refresh_point() - Duration::from_millis(10));
+            assert!(queued(&r).is_empty());
+
+            tick(&mut r, t1 + refresh_point() + Duration::from_millis(10));
+            assert_eq!(queued_keys(&r), [refresh_of(iface, NEIGHBOUR_1_ADDR)]);
+        }
+
+        #[test]
+        fn an_unselected_route_never_asks_for_a_refresh() {
+            let mut r = router("node_1");
+            let t0 = Instant::from_secs(0);
+            let iface = setup(&mut r, t0);
+            advertise(&mut r, t0, iface, NEIGHBOUR_1_ADDR, SETTLED_METRIC);
+            advertise(&mut r, t0, iface, NEIGHBOUR_2_ADDR, SETTLED_METRIC + 1);
+            assert!(!is_selected(
+                &mut r,
+                iface,
+                NEIGHBOUR_2_ADDR,
+                PREFIX_A,
+                PLEN
+            ));
+
+            tick(&mut r, t0 + refresh_point() + Duration::from_millis(10));
+            assert_eq!(
+                queued_keys(&r),
+                [refresh_of(iface, NEIGHBOUR_1_ADDR)],
+                "only the selected route asks"
+            );
+        }
+
+        #[test]
+        fn a_retracted_route_never_asks_for_a_refresh() {
+            let mut r = router("node_1");
+            let t0 = Instant::from_secs(0);
+            let iface = setup(&mut r, t0);
+            advertise(&mut r, t0, iface, NEIGHBOUR_1_ADDR, SETTLED_METRIC);
+            send_updates(
+                &mut r,
+                t0,
+                iface,
+                NEIGHBOUR_1_ADDR,
+                ORIGIN_1,
+                &[UpdateTlv::retraction_of(PLEN, &PREFIX_A_WIRE)],
+            );
+
+            tick(&mut r, t0 + refresh_point() + Duration::from_millis(10));
+            assert!(queued(&r).is_empty());
+        }
+
+        fn router_with_refresh_point(point: DurationMultiplier) -> BabelRouter<'static> {
+            let mut config =
+                BabelRouterConfig::new(RouterId::try_from("node_1").expect("bad router id"));
+            config.set_route_refresh_point(point);
+            BabelRouter::new(config)
+        }
+
+        #[test]
+        fn the_refresh_point_is_configurable() {
+            let mut r = router_with_refresh_point(DurationMultiplier::new(1, 2));
+            let t0 = Instant::from_secs(0);
+            let iface = setup(&mut r, t0);
+            advertise(&mut r, t0, iface, NEIGHBOUR_1_ADDR, SETTLED_METRIC);
+
+            tick(&mut r, t0 + hold() / 2 - Duration::from_millis(10));
+            assert!(queued(&r).is_empty(), "too early to ask");
+
+            tick(&mut r, t0 + hold() / 2 + Duration::from_millis(10));
+            assert_eq!(queued_keys(&r), [refresh_of(iface, NEIGHBOUR_1_ADDR)]);
+        }
+
+        #[test]
+        fn a_refresh_point_at_the_hold_time_never_asks() {
+            let mut r = router_with_refresh_point(DurationMultiplier::new(1, 1));
+            let t0 = Instant::from_secs(0);
+            let iface = setup(&mut r, t0);
+            advertise(&mut r, t0, iface, NEIGHBOUR_1_ADDR, SETTLED_METRIC);
+
+            tick(&mut r, t0 + hold() - Duration::from_millis(1));
+            assert!(queued(&r).is_empty());
+        }
+
+        /// Without the refresh point in the wake-up, a router with nothing else to do would sleep
+        /// straight through it to the expiry.
+        #[test]
+        fn the_router_wakes_for_the_refresh_point() {
+            let mut r = router("node_1");
+            let t0 = Instant::from_secs(0);
+            let iface = setup(&mut r, t0);
+            advertise(&mut r, t0, iface, NEIGHBOUR_1_ADDR, SETTLED_METRIC);
+
+            let now = t0 + refresh_point() - Duration::from_secs(1);
+            let next_poll = r
+                .poll_tick(now)
+                .expect("poll should succeed")
+                .expect("something is scheduled");
+            assert!(
+                next_poll <= Duration::from_secs(1),
+                "woke after {next_poll:?}, past the refresh point"
+            );
+        }
+
+        // A selected route's metric got much worse (babeld's `send_triggered_update`).
+
+        /// Two interfaces, the neighbours on the first, and `(PREFIX_A, NEIGHBOUR_1)` selected at
+        /// [`SETTLED_METRIC`].
+        fn settled_on_two_interfaces(
+            r: &mut BabelRouter<'static>,
+            now: Instant,
+        ) -> (InterfaceHandle, InterfaceHandle) {
+            // Registered first: once the neighbours exist, the drain poll would go to their IHUs
+            // on iface_1 and leave this interface's wildcard request queued.
+            let iface_2 = drained_iface(r, now, "iface_2");
+            let iface_1 = setup(r, now);
+            advertise(r, now, iface_1, NEIGHBOUR_1_ADDR, SETTLED_METRIC);
+            assert!(is_selected(r, iface_1, NEIGHBOUR_1_ADDR, PREFIX_A, PLEN));
+            assert!(queued(r).is_empty());
+            (iface_1, iface_2)
+        }
+
+        #[test]
+        fn a_large_metric_rise_on_the_selected_route_requests_on_every_interface() {
+            let mut r = router("node_1");
+            let t0 = Instant::from_secs(0);
+            let (iface_1, iface_2) = settled_on_two_interfaces(&mut r, t0);
+
+            advertise(
+                &mut r,
+                t0,
+                iface_1,
+                NEIGHBOUR_1_ADDR,
+                SETTLED_METRIC + ROUTE_REQUEST_METRIC_INCREASE,
+            );
+
+            let kind = RequestKind::Route(Some(dest(PREFIX_A, PLEN)));
+            assert_eq!(
+                queued_keys(&r),
+                [
+                    (RequestTarget::Multicast(iface_1), kind),
+                    (RequestTarget::Multicast(iface_2), kind),
+                ]
+            );
+        }
+
+        #[test]
+        fn a_smaller_metric_rise_requests_nothing() {
+            let mut r = router("node_1");
+            let t0 = Instant::from_secs(0);
+            let (iface_1, _) = settled_on_two_interfaces(&mut r, t0);
+
+            advertise(
+                &mut r,
+                t0,
+                iface_1,
+                NEIGHBOUR_1_ADDR,
+                SETTLED_METRIC + ROUTE_REQUEST_METRIC_INCREASE - 1,
+            );
+
+            assert!(queued(&r).is_empty());
+        }
+
+        #[test]
+        fn a_metric_rise_on_an_unselected_route_requests_nothing() {
+            let mut r = router("node_1");
+            let t0 = Instant::from_secs(0);
+            let (iface_1, _) = settled_on_two_interfaces(&mut r, t0);
+            advertise(&mut r, t0, iface_1, NEIGHBOUR_2_ADDR, SETTLED_METRIC + 1);
+            assert!(!is_selected(
+                &mut r,
+                iface_1,
+                NEIGHBOUR_2_ADDR,
+                PREFIX_A,
+                PLEN
+            ));
+
+            advertise(
+                &mut r,
+                t0,
+                iface_1,
+                NEIGHBOUR_2_ADDR,
+                SETTLED_METRIC + 1 + ROUTE_REQUEST_METRIC_INCREASE,
+            );
+
+            assert!(queued(&r).is_empty());
         }
     }
 }

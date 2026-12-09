@@ -1,5 +1,6 @@
 use crate::data_structures::interface::{Interface, InterfaceTable};
 use crate::data_structures::neighbour::{Neighbour, NeighbourIndex, NeighbourTable};
+use crate::data_structures::requests::{RequestKind, RequestQueue};
 use crate::data_structures::route::RouteError;
 use crate::data_structures::route::route_entry::Route;
 use crate::data_structures::source::SourceIndex;
@@ -8,11 +9,21 @@ use crate::data_types::seqno::SeqNo;
 use crate::data_types::{Address, Interval};
 use crate::extension::address::AddressExt;
 use crate::metric::Metric;
+use crate::router::config::DEFAULT_ROUTE_REFRESH_POINT;
 use crate::utils::storage::{InsertError, InternallyKeyed, Table};
 use crate::utils::{DurationMultiplier, Instant, ManagedSlice};
 
 pub const DEFAULT_SMOOTHING_MULTIPLE: DurationMultiplier = DurationMultiplier::new(3, 1);
 pub const METRIC_DIFFERENCE_THRESHOLD: Metric = Metric::from_raw(100);
+
+/// How far a selected route's metric has to rise from a finite value before this router
+/// multicasts a Route Request for its destination on every interface, looking for a better
+/// alternative.
+///
+/// The RFC leaves this to the implementation
+/// ([Section 3.8.2](https://datatracker.ietf.org/doc/html/rfc8966#name-sending-requests): a node
+/// "MAY send a request at any time"). The value is babeld's, from `send_triggered_update`.
+pub const ROUTE_REQUEST_METRIC_INCREASE: u16 = 288;
 
 /// Route table as defined in
 /// [Section 3.2.6](https://datatracker.ietf.org/doc/html/rfc8966#name-the-route-table)
@@ -23,6 +34,10 @@ pub struct RouteTable<'storage, A: AddressExt> {
     /// The multiple of a route's update interval that will determine how long this table keeps the
     /// route.
     pub(crate) route_expiry_time: DurationMultiplier,
+
+    /// The fraction of a selected route's hold time after which it asks the neighbour that
+    /// advertised it for a refresh.
+    pub(crate) route_refresh_point: DurationMultiplier,
 
     /// Multiple of the hello timer of a given route that should be used to generate the time
     /// constant of a route's smoothed metric.
@@ -48,6 +63,7 @@ where
         Self {
             inner: Table::new(storage),
             route_expiry_time: route_expiry,
+            route_refresh_point: DEFAULT_ROUTE_REFRESH_POINT,
             smoothing_multiple: DEFAULT_SMOOTHING_MULTIPLE,
         }
     }
@@ -98,8 +114,18 @@ where
     /// Recomputes the metric of every route `neighbour` advertised, and queues a triggered update
     /// for any of them still holding a destination whose metric moved significantly.
     ///
+    /// A selected route whose metric rose by [`ROUTE_REQUEST_METRIC_INCREASE`] or more from a
+    /// finite value also queues a multicast Route Request for its destination on every interface,
+    /// so a better alternative is found quickly. This covers both a link cost going up and the
+    /// neighbour advertising a worse metric: an update only stores the advertised metric, and the
+    /// computed one is brought up to date here.
+    ///
     /// `interfaces` and `neighbours` are only there for that queueing — a triggered update goes to
     /// every neighbour on every interface, not just the one whose link cost moved.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the tables every outgoing queue needs to reach its neighbours"
+    )]
     pub(crate) fn update_metrics_for_neighbour(
         &mut self,
         now: Instant,
@@ -108,6 +134,7 @@ where
         interfaces: &InterfaceTable<A>,
         neighbours: &NeighbourTable<A>,
         update_queue: &mut UpdateQueue<A>,
+        request_queue: &mut RequestQueue<A>,
     ) {
         let smoothing_multiple = self.smoothing_multiple;
         let neighbour_idx = neighbour.key();
@@ -132,6 +159,18 @@ where
                     route.destination(),
                     interfaces,
                     neighbours,
+                );
+            }
+
+            if route.selected
+                && old_computed.is_finite()
+                && u32::from(route.computed_metric().raw())
+                    >= u32::from(old_computed.raw()) + u32::from(ROUTE_REQUEST_METRIC_INCREASE)
+            {
+                request_queue.queue_on_all_interfaces(
+                    interfaces,
+                    neighbours,
+                    RequestKind::Route(Some(*route.destination())),
                 );
             }
         }
