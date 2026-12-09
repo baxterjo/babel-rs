@@ -192,11 +192,19 @@ where
                 &mut active_dest,
                 &mut next_poll,
                 &mut self.source_table,
+                &mut self.pending_seqno,
                 AllRoutes::new(&self.originated_routes, &self.route_table),
                 LocalOrigin {
                     router_id: self.id,
                     seqno: self.route_seqno,
                 },
+                writer
+            ));
+
+            b_trace!("Polling for seqno requests");
+            writer = ok_or_try_send!(self.pending_seqno.poll_for_requests(
+                interface,
+                &mut active_dest,
                 writer
             ));
 
@@ -326,6 +334,11 @@ where
                 false
             }
         });
+
+        // Drop the forwarded seqno requests that have outlived their expiry.
+        if let Some(remaining) = self.pending_seqno.poll_tick(now) {
+            next_poll = Some(next_poll.map_or(remaining, |cur| cur.min(remaining)));
+        }
 
         // This is the only place where route selection is done, so polling output is required to
         // update the routing table.

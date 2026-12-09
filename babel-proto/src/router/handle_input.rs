@@ -1,7 +1,4 @@
-use crate::data_structures::interface::interface_entry::{
-    DEFAULT_HOP_COUNT, DEFAULT_REQUEST_INTERVAL_SEC, DEFAULT_REQUEST_RETRIES,
-};
-use crate::data_structures::interface::{DEFAULT_MULTICAST_HELLO_INTERVAL_SECS, Interface};
+use crate::data_structures::interface::Interface;
 use crate::data_structures::neighbour::NeighbourIndex;
 use crate::data_structures::pending_seqno::pending_seqno_entry::SeqnoRequest;
 use crate::data_structures::route::{RouteError, RouteIndex};
@@ -9,12 +6,12 @@ use crate::data_structures::source::SourceIndex;
 use crate::data_types::address_encoding::AddressEncoding;
 use crate::data_types::destination::RouteDestination;
 use crate::data_types::{Address, RouterId};
-use crate::data_views::AllRoutes;
+use crate::data_views::all_routes::is_eligible;
+use crate::data_views::{AllRoutes, AnyRoute, LocalOrigin};
 use crate::error::BabelError;
 use crate::extension::address::AddressExt;
 use crate::extension::parser_state::ParserStateExt;
 use crate::input::{Receive, ReceiveDestination};
-use crate::metric::Metric;
 use crate::packet::packet_slice::PacketSlice;
 use crate::packet::parser::Parser;
 use crate::packet::tlv::reader::TlvReader;
@@ -600,7 +597,17 @@ where
             }
         };
 
-        Ok(neighbour.key())
+        let neighbour_key = neighbour.key();
+
+        self.satisfy_pending_seqno(
+            now,
+            &RouteIndex {
+                destination: resolved_update.destination,
+                neighbour: neighbour_key,
+            },
+        );
+
+        Ok(neighbour_key)
     }
 
     //  _  _   _   _  _ ___  _    ___   ___  ___  _   _ _____ ___   ___ ___ ___
@@ -645,6 +652,7 @@ where
                     interface,
                     destination,
                     neighbour.key(),
+                    false,
                 )?;
             }
         } else {
@@ -656,6 +664,7 @@ where
                 interface,
                 RouteDestination::new(prefix, plen)?,
                 neighbour.key(),
+                false,
             )?;
         }
         Ok(())
@@ -679,12 +688,12 @@ where
             iface: interface.key(),
             addr: *source_addr,
         };
-        let Some(_neighbour) = self.neighbor_table.inner.get_by_key(&requester) else {
+        if self.neighbor_table.inner.get_by_key(&requester).is_none() {
             return Err(BabelError::TlvFromUnknownNeighbour(
-                "route_request",
+                "seqno_request",
                 requester,
             ));
-        };
+        }
 
         // AE **MUST NOT** be zero for this TLV
         if seqno_req.ae() == 0 {
@@ -700,68 +709,167 @@ where
         let ae = AddressEncoding::try_from(seqno_req.ae())?;
         let prefix_bytes = seqno_req.prefix(ae.implied_prefix_octets())?;
         let prefix = Address::from_bytes(ae, prefix_bytes)?;
+        let destination = RouteDestination::new(prefix, seqno_req.plen())?;
+        let requested_router_id = RouterId::from(seqno_req.router_id());
+        let requested_seqno = seqno_req.seqno();
 
-        if let Some(selected_route) = self
-            .route_table
-            .get_selected_mut(&RouteDestination::new(prefix, seqno_req.plen())?)
-        {
-            // If this router does not have a valid route for this prefix, do nothing.
-            if selected_route.computed_metric().is_infinite() {
-                return Ok(());
-            }
+        // The selected route may be one this router originates or one it learned. Everything
+        // needed from it is copied out here, so the tables are free to change below.
+        let origin = LocalOrigin {
+            router_id: self.id,
+            seqno: self.route_seqno,
+        };
+        let Some((advertised, selected_next_hop)) =
+            AllRoutes::new(&self.originated_routes, &self.route_table)
+                .get_selected(&destination)
+                // "If a selected route for the given prefix exists and has finite metric [...]"
+                .filter(|route| route.metric().is_finite())
+                .map(|route| {
+                    let next_hop = match route {
+                        AnyRoute::Learned(route) => Some(*route.neighbour()),
+                        AnyRoute::Originated(_) => None,
+                    };
+                    (route.advertisement(origin), next_hop)
+                })
+        else {
+            // No route to answer from and no next hop to forward to.
+            return Ok(());
+        };
 
-            // IF the current selected route seqno is not lower than the requested seqno
-            // OR the router ID is different for the selected route
-            // THEN queue an update.
-            //
-            // This happens if the requesting router has missed an update.
-            if !(selected_route.seqno < seqno_req.seqno())
-                || selected_route.source().router_id != RouterId::from(seqno_req.router_id())
-            {
-                self.update_queue.queue_route_response(
-                    now,
-                    interface,
-                    *selected_route.destination(),
-                    requester,
-                )?;
-                return Ok(());
-            }
-
-            let requested_router_id = RouterId::from(seqno_req.router_id());
-
-            if requested_router_id == selected_route.source().router_id
-                && seqno_req.seqno() > selected_route.seqno
-            {
-                if requested_router_id == self.id {
-                    selected_route.seqno += 1;
-                    self.update_queue.queue_route_response(
-                        now,
-                        interface,
-                        *selected_route.destination(),
-                        requester,
-                    )?;
-                } else if seqno_req.hop_count() >= 2 {
-                    let request = SeqnoRequest::new(
-                        now,
-                        prefix,
-                        seqno_req.plen(),
-                        requested_router_id,
-                        seqno_req.seqno(),
-                        Some(requester),
-                        DEFAULT_REQUEST_RETRIES,
-                        Duration::from_secs(DEFAULT_REQUEST_INTERVAL_SEC).into(),
-                        seqno_req.hop_count(),
-                    );
-
-                    if let Err(err) = self.pending_seqno.insert(request) {
-                        b_debug!("Err: {:?}", err);
-                    }
-                }
-            }
+        // Either the router-ids differ, or the route is already at least as new as what was asked
+        // for. Either way the requester is satisfied by an update this router can send now.
+        // Two seqnos 2^15 apart do not compare, and neither is then smaller than the other.
+        let route_no_older =
+            advertised.seqno.partial_cmp(&requested_seqno) != Some(core::cmp::Ordering::Less);
+        // As in babeld, the answer is an urgent update to every neighbour on the interface the
+        // request came in on: the requester is starved for this route, so it is not held to the
+        // rate limit a route request's answer is, and any other neighbour there asking for the same
+        // thing hears it too.
+        if advertised.router_id != requested_router_id || route_no_older {
+            self.update_queue
+                .queue_seqno_reply(now, interface, destination, &self.neighbor_table);
+            return Ok(());
         }
+
+        // The router-ids match and the request asks for a newer seqno than the route carries. As
+        // in babeld, a request too far ahead of what is known is "hopelessly out-of-date" and
+        // ignored, rather than chased.
+        let ahead = (requested_seqno - advertised.seqno).0 as i16;
+        if ahead > HOPELESSLY_OUT_OF_DATE {
+            b_debug!("Seqno request {ahead} ahead of the route - ignored as out of date");
+            return Ok(());
+        }
+
+        if requested_router_id == self.id {
+            // This router is the originator. Its seqno is shared by every route it originates,
+            // and it rises by exactly one however far ahead the request is: "A node MUST NOT
+            // increase its sequence number by more than 1 in reaction to a single seqno request."
+            self.route_seqno += 1;
+            self.update_queue
+                .queue_seqno_reply(now, interface, destination, &self.neighbor_table);
+            return Ok(());
+        }
+
+        // 4.6.11: "A request MUST NOT be forwarded if its Hop Count field is 1."
+        if seqno_req.hop_count() < 2 {
+            return Ok(());
+        }
+
+        if self.pending_seqno.is_redundant(
+            now,
+            &destination,
+            requested_router_id,
+            requested_seqno,
+            interface.key(),
+        ) {
+            b_debug!("Seqno request redundant with one already forwarded - not forwarded");
+            return Ok(());
+        }
+
+        // Only a learned route can carry another router's router-id, so this is always `Some`.
+        let Some(selected_next_hop) = selected_next_hop else {
+            return Ok(());
+        };
+
+        // Forward to the selected route's next hop, unless that is the requester: sending the
+        // request straight back would only bounce it between the two until its hops run out. Then
+        // fall back to the next hop of any other feasible route.
+        let next_hop = if selected_next_hop != requester {
+            Some(selected_next_hop)
+        } else {
+            let sources = &self.source_table;
+            self.route_table
+                .inner
+                .iter_run(|route| route.destination().cmp(&destination))
+                .filter(|route| route.neighbour() != &requester && is_eligible(sources, route))
+                .map(|route| *route.neighbour())
+                .next()
+        };
+        let Some(next_hop) = next_hop else {
+            b_debug!("No next hop other than the requester - seqno request not forwarded");
+            return Ok(());
+        };
+
+        let request = SeqnoRequest::forwarded(
+            now,
+            destination,
+            requested_router_id,
+            requested_seqno,
+            requester,
+            next_hop,
+            // 3.8.1.2: the request is forwarded "with the hop count decreased by one".
+            seqno_req.hop_count() - 1,
+        );
+
+        if let Err(err) = self.pending_seqno.record(now, request) {
+            b_debug!("Seqno request not forwarded: {:?}", err);
+        }
+
         Ok(())
     }
+
+    /// Passes on the answer to a forwarded seqno request, if the route an update just refreshed
+    /// is the selected one and now answers it.
+    ///
+    /// 3.8.1.2: a node SHOULD "forward the reply [...] as an urgent TLV". As babeld does in
+    /// `send_triggered_update`, the reply is an urgent update on every interface, and queuing it
+    /// for all of them satisfies the request. A route that is not selected yet answers nothing
+    /// here; if selection picks it, the triggered update that follows carries the reply, and the
+    /// request is satisfied as that update is written out.
+    fn satisfy_pending_seqno(&mut self, now: Instant, route: &RouteIndex<A>) {
+        let Some((router_id, seqno)) = self
+            .route_table
+            .inner
+            .get_by_key(route)
+            .filter(|route| route.selected && route.computed_metric().is_finite())
+            .map(|route| (route.source().router_id, route.seqno))
+        else {
+            return;
+        };
+
+        if !self
+            .pending_seqno
+            .would_satisfy(now, &route.destination, router_id, seqno)
+        {
+            return;
+        }
+
+        for interface in self.iface_table.inner.iter() {
+            self.update_queue.queue_seqno_reply(
+                now,
+                interface,
+                route.destination,
+                &self.neighbor_table,
+            );
+        }
+        self.pending_seqno
+            .satisfy(&route.destination, router_id, seqno, None);
+    }
 }
+
+/// How far ahead of the route a requested seqno may be before the request is ignored as stale.
+/// babeld's limit.
+const HOPELESSLY_OUT_OF_DATE: i16 = 100;
 
 /// Decides whether an IHU was meant for this node.
 ///
@@ -5470,11 +5578,15 @@ mod test {
     ///
     /// So a request ends in one of three ways, and the tests below are grouped by them: it is
     /// answered (an update owed to the requester), it is forwarded (an entry in the pending seqno
-    /// table, held on the requester's behalf), or it is dropped. The forwarding itself — choosing
-    /// the next hop and putting the request back on the wire — belongs to the poll, so what is
-    /// checked here is only that the entry it will work from was filed correctly.
+    /// table, held on the requester's behalf and naming the next hop), or it is dropped. Putting a
+    /// forwarded request on the wire, resending it and expiring it belong to the poll, and
+    /// clearing it belongs to the update that answers it; those have tests of their own at the
+    /// end.
     mod seqno_requests {
         use super::*;
+        use crate::data_structures::originated_route::originated_route_entry::OriginatedRouteIndex;
+        use crate::data_structures::pending_seqno::pending_seqno_entry::REQUEST_TIMEOUT;
+        use crate::output::{Output, TransmitDestination};
 
         /// The only encoding these tests ask in. AE 0 is the one a seqno request may not use.
         const AE_IPV6: u8 = 2;
@@ -5594,27 +5706,47 @@ mod test {
             plen: u8,
             router_id: RouterId,
             seqno: SeqNo,
-            on_behalf_of: Option<NeighbourIndex<NoExtension>>,
+            /// The interface the reply goes out on, `None` for every interface.
+            reply_on: Option<InterfaceHandle>,
+            /// The neighbour it is still to be forwarded to, `None` once it has been.
+            send_to: Option<NeighbourIndex<NoExtension>>,
+            /// The Hop Count the request goes out with.
             hop_count: u8,
         }
 
         impl Pending {
-            /// A request for `PREFIX_A/64` forwarded on behalf of neighbour 2.
+            /// A request for `PREFIX_A/64` that arrived on `iface` with `hops_received`, and is
+            /// still to be forwarded to neighbour 1, the next hop of the selected route.
+            ///
+            /// 3.8.1.2: it goes out "with the hop count decreased by one".
             fn for_requester(
                 iface: InterfaceHandle,
                 router_id: [u8; 8],
                 seqno: u16,
-                hop_count: u8,
+                hops_received: u8,
             ) -> Self {
                 Self {
                     prefix: PREFIX_A.into(),
                     plen: PLEN,
                     router_id: RouterId::from(&router_id),
                     seqno: SeqNo(seqno),
-                    on_behalf_of: Some(nbr_idx(iface, NEIGHBOUR_2_ADDR)),
-                    hop_count,
+                    reply_on: Some(iface),
+                    send_to: Some(nbr_idx(iface, NEIGHBOUR_1_ADDR)),
+                    hop_count: hops_received - 1,
                 }
             }
+        }
+
+        /// A reply for `PREFIX_A/64` sent to the whole of `iface`: one urgent update owed to every
+        /// neighbour there, as babeld sends both its answers and its relayed replies.
+        fn reply_on(iface: InterfaceHandle) -> Vec<UpdateIndex<NoExtension>> {
+            [NEIGHBOUR_1_ADDR, NEIGHBOUR_2_ADDR, NEIGHBOUR_3_ADDR]
+                .into_iter()
+                .map(|addr| UpdateIndex {
+                    destination: dest(PREFIX_A, PLEN),
+                    neighbour: nbr_idx(iface, addr),
+                })
+                .collect()
         }
 
         fn pending_requests(r: &BabelRouter<'static>) -> Vec<Pending> {
@@ -5625,11 +5757,29 @@ mod test {
                     prefix: *req.prefix(),
                     plen: *req.prefix_len(),
                     router_id: *req.router_id(),
-                    seqno: req.seqno,
-                    on_behalf_of: req.neighbour,
+                    seqno: *req.seqno(),
+                    reply_on: *req.reply_on(),
+                    send_to: *req.send_to(),
                     hop_count: *req.hop_count(),
                 })
                 .collect()
+        }
+
+        /// A router originating `PREFIX_A/64` itself, with nothing owed to anybody.
+        fn one_originated_route(r: &mut BabelRouter<'static>, now: Instant) -> InterfaceHandle {
+            let iface = three_neighbours(r, now);
+            r.originate_route(
+                now,
+                OriginatedRouteIndex {
+                    destination: dest(PREFIX_A, PLEN),
+                    interface: iface,
+                },
+                Metric::from_raw(0),
+            )
+            .expect("the originated route table has room");
+            tick(r, now);
+            drain_updates(r);
+            iface
         }
 
         fn route_seqno(r: &mut BabelRouter<'static>, iface: InterfaceHandle) -> SeqNo {
@@ -5644,7 +5794,8 @@ mod test {
         // /_/ \_\_|\_|___/ \_/\_/ |___|_|_\___|___/
 
         /// The selected route already carries the seqno that was asked for, so this node can
-        /// satisfy the request itself: it owes the requester an update, and nobody else anything.
+        /// satisfy the request itself: an urgent update to the interface the request came in on,
+        /// as babeld answers.
         #[test]
         fn a_request_for_the_seqno_the_route_already_has_is_answered() {
             let mut r = router("node_1");
@@ -5661,7 +5812,7 @@ mod test {
                 ORIGIN_1,
             );
 
-            assert_eq!(answers(&mut r), alloc::vec![answer_to_requester(iface)]);
+            assert_eq!(answers(&mut r), reply_on(iface));
             assert_eq!(
                 pending_requests(&r),
                 alloc::vec![],
@@ -5687,7 +5838,7 @@ mod test {
                 ORIGIN_1,
             );
 
-            assert_eq!(answers(&mut r), alloc::vec![answer_to_requester(iface)]);
+            assert_eq!(answers(&mut r), reply_on(iface));
             assert_eq!(pending_requests(&r), alloc::vec![]);
             assert_eq!(
                 route_seqno(&mut r, iface),
@@ -5715,7 +5866,7 @@ mod test {
 
             request(&mut r, t0, iface, NEIGHBOUR_2_ADDR, 65534, HOPS, ORIGIN_1);
 
-            assert_eq!(answers(&mut r), alloc::vec![answer_to_requester(iface)]);
+            assert_eq!(answers(&mut r), reply_on(iface));
             assert_eq!(pending_requests(&r), alloc::vec![]);
         }
 
@@ -5746,7 +5897,7 @@ mod test {
                 ORIGIN_1,
             );
 
-            assert_eq!(answers(&mut r), alloc::vec![answer_to_requester(iface)]);
+            assert_eq!(answers(&mut r), reply_on(iface));
             assert_eq!(pending_requests(&r), alloc::vec![]);
             assert_eq!(
                 route_seqno(&mut r, iface),
@@ -5777,7 +5928,7 @@ mod test {
 
             assert_eq!(
                 answers(&mut r),
-                alloc::vec![answer_to_requester(iface)],
+                reply_on(iface),
                 "the selected route's originator is not the one the request names"
             );
             assert_eq!(
@@ -5788,33 +5939,53 @@ mod test {
             );
         }
 
+        /// A prefix this node originates lives in the originated route table, not the route
+        /// table, and a request for it at the seqno this node already announces is answered from
+        /// there without touching the seqno.
+        #[test]
+        fn a_request_for_an_originated_prefix_at_its_current_seqno_is_answered() {
+            let mut r = router("node_1");
+            let t0 = Instant::from_secs(0);
+            let iface = one_originated_route(&mut r, t0);
+            let seqno = r.route_seqno();
+            let origin = own_id(&r);
+
+            request(&mut r, t0, iface, NEIGHBOUR_2_ADDR, seqno.0, HOPS, origin);
+
+            assert_eq!(r.route_seqno(), seqno, "the request is already satisfied");
+            assert_eq!(answers(&mut r), reply_on(iface));
+            assert_eq!(pending_requests(&r), alloc::vec![]);
+        }
+
         /// The originator of the route is this node, so this node is the one the requested seqno
-        /// has to come from. It is raised by exactly one, however far ahead the request is — "A
-        /// node MUST NOT increase its sequence number by more than 1 in reaction to a single seqno
-        /// request" — and the requester is answered with the new one.
+        /// has to come from. Its own seqno — the one every originated route is announced with — is
+        /// raised by exactly one, however far ahead the request is: "A node MUST NOT increase its
+        /// sequence number by more than 1 in reaction to a single seqno request". The requester is
+        /// answered with the new one.
         #[test]
         fn a_request_to_the_originator_raises_its_seqno_by_one_and_is_answered() {
             let mut r = router("node_1");
             let t0 = Instant::from_secs(0);
+            let iface = one_originated_route(&mut r, t0);
+            let before = r.route_seqno();
             let origin = own_id(&r);
-            let iface = one_route(&mut r, t0, origin);
 
             request(
                 &mut r,
                 t0,
                 iface,
                 NEIGHBOUR_2_ADDR,
-                NEWER_SEQNO,
+                (before + NEWER_SEQNO).0,
                 HOPS,
                 origin,
             );
 
             assert_eq!(
-                route_seqno(&mut r, iface),
-                SeqNo(ROUTE_SEQNO + 1),
+                r.route_seqno(),
+                before + 1,
                 "one step, not all the way to the requested seqno"
             );
-            assert_eq!(answers(&mut r), alloc::vec![answer_to_requester(iface)]);
+            assert_eq!(answers(&mut r), reply_on(iface));
             assert_eq!(
                 pending_requests(&r),
                 alloc::vec![],
@@ -5828,21 +5999,22 @@ mod test {
         fn a_last_hop_request_to_the_originator_is_still_answered() {
             let mut r = router("node_1");
             let t0 = Instant::from_secs(0);
+            let iface = one_originated_route(&mut r, t0);
+            let before = r.route_seqno();
             let origin = own_id(&r);
-            let iface = one_route(&mut r, t0, origin);
 
             request(
                 &mut r,
                 t0,
                 iface,
                 NEIGHBOUR_2_ADDR,
-                NEWER_SEQNO,
+                (before + NEWER_SEQNO).0,
                 LAST_HOP,
                 origin,
             );
 
-            assert_eq!(route_seqno(&mut r, iface), SeqNo(ROUTE_SEQNO + 1));
-            assert_eq!(answers(&mut r), alloc::vec![answer_to_requester(iface)]);
+            assert_eq!(r.route_seqno(), before + 1);
+            assert_eq!(answers(&mut r), reply_on(iface));
         }
 
         //  ___ ___  _____      ___   ___ ___  ___ ___
@@ -5853,8 +6025,8 @@ mod test {
         /// The seqno asked for is newer than anything this node has, and the originator is
         /// somebody else, so the only way to satisfy it is to pass it on. The entry is filed under
         /// exactly what was asked for, on behalf of the neighbour that asked — that is who the
-        /// reply is relayed to when it arrives — and carries the Hop Count the poll will decrement
-        /// when it forwards it.
+        /// reply is relayed to when it arrives — names the selected route's next hop, and carries
+        /// the Hop Count it goes out with: one less than it arrived with.
         #[test]
         fn a_request_for_a_newer_seqno_is_forwarded_on_behalf_of_the_requester() {
             let mut r = router("node_1");
@@ -5986,8 +6158,288 @@ mod test {
                     NEWER_SEQNO + 1,
                     HOPS
                 )],
-                "a request for more than is in flight replaces it rather than sitting beside it"
+                "a request for more than is in flight raises it rather than sitting beside it"
             );
+        }
+
+        /// A newer request from a second neighbour on the same interface is forwarded again and
+        /// refreshes the entry already held. The entry remembers the interface, not the requester,
+        /// and the reply goes to every neighbour there, so the second requester hears it as well as
+        /// the first.
+        #[test]
+        fn a_request_from_a_second_neighbour_on_the_same_interface_shares_the_reply() {
+            let mut r = router("node_1");
+            let t0 = Instant::from_secs(0);
+            let iface = one_route(&mut r, t0, ORIGIN_1);
+
+            request(
+                &mut r,
+                t0,
+                iface,
+                NEIGHBOUR_2_ADDR,
+                NEWER_SEQNO,
+                HOPS,
+                ORIGIN_1,
+            );
+            request(
+                &mut r,
+                t0,
+                iface,
+                NEIGHBOUR_3_ADDR,
+                NEWER_SEQNO + 1,
+                HOPS,
+                ORIGIN_1,
+            );
+
+            assert_eq!(
+                pending_requests(&r),
+                alloc::vec![Pending::for_requester(
+                    iface,
+                    ORIGIN_1,
+                    NEWER_SEQNO + 1,
+                    HOPS
+                )],
+                "one entry, at the newer request's seqno, replying on the shared interface"
+            );
+
+            send_updates(
+                &mut r,
+                t0,
+                iface,
+                NEIGHBOUR_1_ADDR,
+                ORIGIN_1,
+                &[UpdateTlv::v6(PLEN, &PREFIX_A_WIRE, 100).seqno(NEWER_SEQNO + 1)],
+            );
+
+            assert_eq!(pending_requests(&r), alloc::vec![]);
+            assert_eq!(answers(&mut r), reply_on(iface));
+        }
+
+        /// The same request arriving on a second interface widens the reply to every interface,
+        /// so the requesters on both hear it.
+        #[test]
+        fn a_request_on_a_second_interface_widens_the_reply_to_every_interface() {
+            let mut r = router("node_1");
+            let t0 = Instant::from_secs(0);
+            let iface = one_route(&mut r, t0, ORIGIN_1);
+            let iface_2 = drained_iface(&mut r, t0, "iface_2");
+            established_neighbour(&mut r, t0, iface_2, NEIGHBOUR_2_ADDR);
+            drain_updates(&mut r);
+
+            request(
+                &mut r,
+                t0,
+                iface,
+                NEIGHBOUR_2_ADDR,
+                NEWER_SEQNO,
+                HOPS,
+                ORIGIN_1,
+            );
+            request(
+                &mut r,
+                t0,
+                iface_2,
+                NEIGHBOUR_2_ADDR,
+                NEWER_SEQNO,
+                HOPS,
+                ORIGIN_1,
+            );
+
+            assert_eq!(
+                pending_requests(&r),
+                alloc::vec![Pending {
+                    reply_on: None,
+                    ..Pending::for_requester(iface, ORIGIN_1, NEWER_SEQNO, HOPS)
+                }],
+            );
+
+            send_updates(
+                &mut r,
+                t0,
+                iface,
+                NEIGHBOUR_1_ADDR,
+                ORIGIN_1,
+                &[UpdateTlv::v6(PLEN, &PREFIX_A_WIRE, 100).seqno(NEWER_SEQNO)],
+            );
+
+            let owed = answers(&mut r);
+            for requester in [
+                nbr_idx(iface, NEIGHBOUR_2_ADDR),
+                nbr_idx(iface_2, NEIGHBOUR_2_ADDR),
+            ] {
+                assert!(
+                    owed.contains(&UpdateIndex {
+                        destination: dest(PREFIX_A, PLEN),
+                        neighbour: requester,
+                    }),
+                    "{requester} asked and is owed the reply: {owed:?}"
+                );
+            }
+        }
+
+        /// 3.8.1: a reply goes "either [...] to a multicast address on the interface on which the
+        /// request was received, or to the unicast address of the neighbour that sent the
+        /// request". On an interface that prefers unicast, the relayed reply is a unicast copy to
+        /// each neighbour there.
+        #[test]
+        fn a_relayed_reply_is_unicast_on_an_interface_that_prefers_it() {
+            let mut r = router("node_1");
+            let t0 = Instant::from_secs(0);
+            let mut config: InterfaceConfig<NoExtension> =
+                InterfaceConfig::new_wired(iface_handle("iface_1"), NODE_ADDR.into());
+            config.set_mcast_hello_interval(IFACE_INTERVAL);
+            config.set_prefer_ucast(true);
+            let iface = r
+                .register_interface(t0, config)
+                .expect("register should succeed");
+            r.poll_output(t0).expect("poll should succeed");
+            for addr in [NEIGHBOUR_1_ADDR, NEIGHBOUR_2_ADDR, NEIGHBOUR_3_ADDR] {
+                established_neighbour(&mut r, t0, iface, addr);
+            }
+            send_updates(
+                &mut r,
+                t0,
+                iface,
+                NEIGHBOUR_1_ADDR,
+                ORIGIN_1,
+                &[UpdateTlv::v6(PLEN, &PREFIX_A_WIRE, 100).seqno(ROUTE_SEQNO)],
+            );
+            drain_updates(&mut r);
+
+            request(
+                &mut r,
+                t0,
+                iface,
+                NEIGHBOUR_2_ADDR,
+                NEWER_SEQNO,
+                HOPS,
+                ORIGIN_1,
+            );
+            send_updates(
+                &mut r,
+                t0,
+                iface,
+                NEIGHBOUR_1_ADDR,
+                ORIGIN_1,
+                &[UpdateTlv::v6(PLEN, &PREFIX_A_WIRE, 100).seqno(NEWER_SEQNO)],
+            );
+
+            assert_eq!(answers(&mut r), reply_on(iface));
+            assert!(
+                r.update_queue.inner.iter().all(|u| !u.mcast_allowed),
+                "every copy is unicast"
+            );
+        }
+
+        /// The answer to a seqno request is urgent: it goes out on the next poll even if an update
+        /// for the same destination was just sent to the requester and is waiting out its rate
+        /// limit. A route request's answer is held to that limit.
+        #[test]
+        fn the_answer_to_a_seqno_request_is_not_rate_limited() {
+            let mut r = router("node_1");
+            let t0 = Instant::from_secs(0);
+            let iface = one_route(&mut r, t0, ORIGIN_1);
+            let is_due = |r: &BabelRouter<'static>| {
+                r.update_queue
+                    .inner
+                    .iter()
+                    .any(|u| u.key() == answer_to_requester(iface) && u.send_timer.is_finished(t0))
+            };
+
+            // A route request from neighbour 2, answered and sent: its update now sits out the
+            // rate limit.
+            let pkt = PacketBuilder::new()
+                .route_request(AE_IPV6, PLEN, &PREFIX_A_WIRE)
+                .build();
+            r.handle_input(
+                t0,
+                receive(iface, NEIGHBOUR_2_ADDR, ReceiveDestination::Unicast, &pkt),
+            )
+            .expect("route request should be handled");
+            while let Output::Transmit(_) = r.poll_output(t0).expect("poll should succeed") {}
+            assert!(
+                !is_due(&r),
+                "the premise: the answer was sent and is rate limited"
+            );
+
+            r.handle_input(
+                t0,
+                receive(iface, NEIGHBOUR_2_ADDR, ReceiveDestination::Unicast, &pkt),
+            )
+            .expect("route request should be handled");
+            assert!(!is_due(&r), "a second route request is held to the limit");
+
+            request(
+                &mut r,
+                t0,
+                iface,
+                NEIGHBOUR_2_ADDR,
+                ROUTE_SEQNO,
+                HOPS,
+                ORIGIN_1,
+            );
+            assert!(is_due(&r), "a seqno request is answered now");
+        }
+
+        /// 3.8.1.2: the request goes to the selected route's next hop only if that is not the
+        /// requester. Otherwise it goes to the next hop of another feasible route, so it is not
+        /// sent straight back to the neighbour it came from.
+        #[test]
+        fn a_request_from_the_selected_next_hop_is_forwarded_to_another_feasible_route() {
+            let mut r = router("node_1");
+            let t0 = Instant::from_secs(0);
+            let iface = one_route(&mut r, t0, ORIGIN_1);
+            // A second, worse route through neighbour 3, at the same seqno: feasible, not selected.
+            send_updates(
+                &mut r,
+                t0,
+                iface,
+                NEIGHBOUR_3_ADDR,
+                ORIGIN_1,
+                &[UpdateTlv::v6(PLEN, &PREFIX_A_WIRE, 100).seqno(ROUTE_SEQNO)],
+            );
+            assert!(is_selected(&mut r, iface, NEIGHBOUR_1_ADDR, PREFIX_A, PLEN));
+            drain_updates(&mut r);
+
+            request(
+                &mut r,
+                t0,
+                iface,
+                NEIGHBOUR_1_ADDR,
+                NEWER_SEQNO,
+                HOPS,
+                ORIGIN_1,
+            );
+
+            assert_eq!(
+                pending_requests(&r),
+                alloc::vec![Pending {
+                    send_to: Some(nbr_idx(iface, NEIGHBOUR_3_ADDR)),
+                    ..Pending::for_requester(iface, ORIGIN_1, NEWER_SEQNO, HOPS)
+                }],
+            );
+        }
+
+        /// With no route other than the one through the requester, there is nobody to forward
+        /// to, and sending it back would only bounce it between the two nodes.
+        #[test]
+        fn a_request_from_the_only_next_hop_is_not_forwarded() {
+            let mut r = router("node_1");
+            let t0 = Instant::from_secs(0);
+            let iface = one_route(&mut r, t0, ORIGIN_1);
+
+            request(
+                &mut r,
+                t0,
+                iface,
+                NEIGHBOUR_1_ADDR,
+                NEWER_SEQNO,
+                HOPS,
+                ORIGIN_1,
+            );
+
+            assert_eq!(pending_requests(&r), alloc::vec![]);
+            assert_eq!(answers(&mut r), alloc::vec![]);
         }
 
         //  ___  ___  ___  ___ ___ ___ ___
@@ -6191,8 +6643,410 @@ mod test {
 
             assert_eq!(
                 answers(&mut r),
-                alloc::vec![answer_to_requester(iface)],
+                reply_on(iface),
                 "the third request was still answered"
+            );
+        }
+
+        //  ___ ___  _____      ___   ___ ___ ___ _  _  ___
+        // | __/ _ \| _ \ \    / /_\ | _ \   \_ _| \| |/ __|
+        // | _| (_) |   /\ \/\/ / _ \|   / |) | || .` | (_ |
+        // |_| \___/|_|_\ \_/\_/_/ \_\_|_\___/___|_|\_|\___|
+
+        /// A Seqno Request TLV as the router put it on the wire, and where it sent it.
+        #[derive(Debug, PartialEq, Eq)]
+        struct SentRequest {
+            to: TransmitDestination<NoExtension>,
+            plen: u8,
+            prefix: Vec<u8>,
+            seqno: SeqNo,
+            hop_count: u8,
+            router_id: RouterId,
+        }
+
+        impl SentRequest {
+            /// The request for `PREFIX_A/64` from `ORIGIN_1`, unicast to neighbour 1.
+            fn to_next_hop(seqno: u16, hop_count: u8) -> Self {
+                Self {
+                    to: TransmitDestination::Unicast(NEIGHBOUR_1_ADDR.into()),
+                    plen: PLEN,
+                    prefix: PREFIX_A_WIRE.to_vec(),
+                    seqno: SeqNo(seqno),
+                    hop_count,
+                    router_id: RouterId::from(&ORIGIN_1),
+                }
+            }
+        }
+
+        /// Every Seqno Request TLV the router puts on the wire at `now`, polling until it asks to
+        /// be woken. Everything else it sends is dropped.
+        fn sent_requests(
+            r: &mut BabelRouter<'static>,
+            now: Instant,
+            iface: InterfaceHandle,
+        ) -> Vec<SentRequest> {
+            let mut out = Vec::new();
+            loop {
+                let transmit = match r
+                    .poll_output_for_iface(now, iface)
+                    .expect("poll should succeed")
+                {
+                    Output::SetTimer(_) => return out,
+                    Output::Transmit(transmit) => transmit,
+                };
+
+                let packet =
+                    PacketSlice::from_slice(&transmit.contents).expect("packet should parse");
+                for tlv in packet.body_reader() {
+                    let Tlv::SeqnoRequest(req) = tlv else {
+                        continue;
+                    };
+                    let ae = AddressEncoding::<NoExtension>::try_from(req.ae())
+                        .expect("the router should not write an encoding it cannot read");
+                    out.push(SentRequest {
+                        to: transmit.destination,
+                        plen: req.plen(),
+                        prefix: req
+                            .prefix(ae.implied_prefix_octets())
+                            .expect("the prefix field should be within the TLV")
+                            .to_vec(),
+                        seqno: req.seqno(),
+                        hop_count: req.hop_count(),
+                        router_id: RouterId::from(req.router_id()),
+                    });
+                }
+            }
+        }
+
+        /// A forwarded request goes out on the next poll, unicast to the next hop, with the Hop
+        /// Count decreased by one.
+        #[test]
+        fn a_forwarded_request_is_sent_to_the_next_hop() {
+            let mut r = router("node_1");
+            let t0 = Instant::from_secs(0);
+            let iface = one_route(&mut r, t0, ORIGIN_1);
+
+            request(
+                &mut r,
+                t0,
+                iface,
+                NEIGHBOUR_2_ADDR,
+                NEWER_SEQNO,
+                HOPS,
+                ORIGIN_1,
+            );
+
+            assert_eq!(
+                sent_requests(&mut r, t0, iface),
+                alloc::vec![SentRequest::to_next_hop(NEWER_SEQNO, HOPS - 1)],
+            );
+            assert_eq!(
+                sent_requests(&mut r, t0, iface),
+                alloc::vec![],
+                "it is sent once"
+            );
+        }
+
+        /// As in babeld, a forwarded request is never resent — resending is the requester's job —
+        /// and it is only remembered for [`REQUEST_TIMEOUT`], to relay the reply and to recognise
+        /// redundant requests.
+        #[test]
+        fn a_forwarded_request_is_not_resent_and_expires() {
+            let mut r = router("node_1");
+            let t0 = Instant::from_secs(0);
+            let iface = one_route(&mut r, t0, ORIGIN_1);
+
+            request(
+                &mut r,
+                t0,
+                iface,
+                NEIGHBOUR_2_ADDR,
+                NEWER_SEQNO,
+                HOPS,
+                ORIGIN_1,
+            );
+            assert_eq!(
+                sent_requests(&mut r, t0, iface),
+                alloc::vec![SentRequest::to_next_hop(NEWER_SEQNO, HOPS - 1)],
+            );
+
+            for secs in [2, 6, 14, 30] {
+                assert_eq!(
+                    sent_requests(&mut r, Instant::from_secs(secs), iface),
+                    alloc::vec![],
+                    "not resent at {secs}s"
+                );
+            }
+
+            tick(&mut r, t0 + REQUEST_TIMEOUT - Duration::from_secs(1));
+            assert_eq!(pending_requests(&r).len(), 1, "still remembered");
+            tick(&mut r, t0 + REQUEST_TIMEOUT);
+            assert_eq!(pending_requests(&r), alloc::vec![], "expired");
+        }
+
+        /// A request from another neighbour on the same interface that asks for no more than the
+        /// one already forwarded is redundant: it is not forwarded again. The reply to the one in
+        /// flight goes to the whole interface, so its requester hears it all the same.
+        #[test]
+        fn a_redundant_request_from_another_neighbour_is_not_sent_again() {
+            let mut r = router("node_1");
+            let t0 = Instant::from_secs(0);
+            let iface = one_route(&mut r, t0, ORIGIN_1);
+
+            request(
+                &mut r,
+                t0,
+                iface,
+                NEIGHBOUR_2_ADDR,
+                NEWER_SEQNO,
+                HOPS,
+                ORIGIN_1,
+            );
+            assert_eq!(
+                sent_requests(&mut r, t0, iface),
+                alloc::vec![SentRequest::to_next_hop(NEWER_SEQNO, HOPS - 1)],
+            );
+
+            request(
+                &mut r,
+                t0,
+                iface,
+                NEIGHBOUR_3_ADDR,
+                NEWER_SEQNO - 1,
+                HOPS,
+                ORIGIN_1,
+            );
+            assert_eq!(
+                sent_requests(&mut r, t0, iface),
+                alloc::vec![],
+                "the request in flight already asks for more"
+            );
+        }
+
+        /// As in babeld's `request_redundant`, the same request from an interface the entry does
+        /// not reply on is not redundant: it is forwarded again, and the reply widened to every
+        /// interface.
+        #[test]
+        fn the_same_request_from_another_interface_is_forwarded_again() {
+            let mut r = router("node_1");
+            let t0 = Instant::from_secs(0);
+            let iface = one_route(&mut r, t0, ORIGIN_1);
+            let iface_2 = drained_iface(&mut r, t0, "iface_2");
+            established_neighbour(&mut r, t0, iface_2, NEIGHBOUR_2_ADDR);
+            drain_updates(&mut r);
+
+            request(
+                &mut r,
+                t0,
+                iface,
+                NEIGHBOUR_2_ADDR,
+                NEWER_SEQNO,
+                HOPS,
+                ORIGIN_1,
+            );
+            assert_eq!(
+                sent_requests(&mut r, t0, iface),
+                alloc::vec![SentRequest::to_next_hop(NEWER_SEQNO, HOPS - 1)],
+            );
+
+            request(
+                &mut r,
+                t0,
+                iface_2,
+                NEIGHBOUR_2_ADDR,
+                NEWER_SEQNO,
+                HOPS,
+                ORIGIN_1,
+            );
+            assert_eq!(
+                sent_requests(&mut r, t0, iface),
+                alloc::vec![SentRequest::to_next_hop(NEWER_SEQNO, HOPS - 1)],
+            );
+        }
+
+        /// As in babeld, a request more than 100 seqnos ahead of the route is "hopelessly
+        /// out-of-date" and ignored: not forwarded, and not answered.
+        #[test]
+        fn a_request_far_ahead_of_the_route_is_ignored() {
+            let mut r = router("node_1");
+            let t0 = Instant::from_secs(0);
+            let iface = one_route(&mut r, t0, ORIGIN_1);
+
+            request(
+                &mut r,
+                t0,
+                iface,
+                NEIGHBOUR_2_ADDR,
+                ROUTE_SEQNO + 101,
+                HOPS,
+                ORIGIN_1,
+            );
+
+            assert_eq!(pending_requests(&r), alloc::vec![]);
+            assert_eq!(answers(&mut r), alloc::vec![]);
+
+            request(
+                &mut r,
+                t0,
+                iface,
+                NEIGHBOUR_2_ADDR,
+                ROUTE_SEQNO + 100,
+                HOPS,
+                ORIGIN_1,
+            );
+            assert_eq!(
+                pending_requests(&r).len(),
+                1,
+                "100 ahead is still forwarded"
+            );
+        }
+
+        /// The same limit applies to a request this node originates the route for: its seqno is
+        /// not raised.
+        #[test]
+        fn a_request_to_the_originator_far_ahead_of_its_seqno_is_ignored() {
+            let mut r = router("node_1");
+            let t0 = Instant::from_secs(0);
+            let iface = one_originated_route(&mut r, t0);
+            let before = r.route_seqno();
+            let origin = own_id(&r);
+
+            request(
+                &mut r,
+                t0,
+                iface,
+                NEIGHBOUR_2_ADDR,
+                (before + 101).0,
+                HOPS,
+                origin,
+            );
+
+            assert_eq!(r.route_seqno(), before);
+            assert_eq!(answers(&mut r), alloc::vec![]);
+        }
+
+        /// As in babeld's `satisfy_request`, a selected route from a different originator answers
+        /// the request as well as a newer seqno from the requested one: the requester is no longer
+        /// starved for the originator it named.
+        #[test]
+        fn an_update_from_another_originator_answers_the_request() {
+            let mut r = router("node_1");
+            let t0 = Instant::from_secs(0);
+            let iface = one_route(&mut r, t0, ORIGIN_1);
+
+            request(
+                &mut r,
+                t0,
+                iface,
+                NEIGHBOUR_2_ADDR,
+                NEWER_SEQNO,
+                HOPS,
+                ORIGIN_1,
+            );
+            send_updates(
+                &mut r,
+                t0,
+                iface,
+                NEIGHBOUR_1_ADDR,
+                ORIGIN_2,
+                &[UpdateTlv::v6(PLEN, &PREFIX_A_WIRE, 100).seqno(1)],
+            );
+
+            assert_eq!(pending_requests(&r), alloc::vec![]);
+            assert_eq!(answers(&mut r), reply_on(iface));
+        }
+
+        /// As in babeld's `flushupdates`, the request is also answered when an update that
+        /// satisfies it is written out on the interface its reply is owed on — here the
+        /// triggered update that follows a better route through another neighbour being
+        /// selected, which no received update answered on arrival.
+        #[test]
+        fn a_request_is_answered_when_a_satisfying_update_is_sent() {
+            let mut r = router("node_1");
+            let t0 = Instant::from_secs(0);
+            let iface = one_route(&mut r, t0, ORIGIN_1);
+
+            request(
+                &mut r,
+                t0,
+                iface,
+                NEIGHBOUR_2_ADDR,
+                NEWER_SEQNO,
+                HOPS,
+                ORIGIN_1,
+            );
+            // A new, better route from neighbour 3 at the requested seqno. It is not selected
+            // until the tick after it arrives.
+            send_updates(
+                &mut r,
+                t0,
+                iface,
+                NEIGHBOUR_3_ADDR,
+                ORIGIN_1,
+                &[UpdateTlv::v6(PLEN, &PREFIX_A_WIRE, 10).seqno(NEWER_SEQNO)],
+            );
+            assert!(is_selected(&mut r, iface, NEIGHBOUR_3_ADDR, PREFIX_A, PLEN));
+            assert_eq!(
+                pending_requests(&r).len(),
+                1,
+                "the premise: nothing answered it on arrival"
+            );
+
+            assert_eq!(
+                sent_requests(&mut r, t0, iface),
+                alloc::vec![],
+                "the triggered update goes out first and answers it, so it is never forwarded"
+            );
+            assert_eq!(pending_requests(&r), alloc::vec![]);
+        }
+
+        /// An update from the originator at the requested seqno or newer answers the request: the
+        /// entry is cleared and the answer is passed on to the neighbour the request was forwarded
+        /// for. One at an older seqno does not.
+        #[test]
+        fn an_update_that_answers_a_forwarded_request_is_relayed_to_the_requester() {
+            let mut r = router("node_1");
+            let t0 = Instant::from_secs(0);
+            let iface = one_route(&mut r, t0, ORIGIN_1);
+
+            request(
+                &mut r,
+                t0,
+                iface,
+                NEIGHBOUR_2_ADDR,
+                NEWER_SEQNO,
+                HOPS,
+                ORIGIN_1,
+            );
+
+            send_updates(
+                &mut r,
+                t0,
+                iface,
+                NEIGHBOUR_1_ADDR,
+                ORIGIN_1,
+                &[UpdateTlv::v6(PLEN, &PREFIX_A_WIRE, 100).seqno(NEWER_SEQNO - 1)],
+            );
+            assert_eq!(
+                pending_requests(&r),
+                alloc::vec![Pending::for_requester(iface, ORIGIN_1, NEWER_SEQNO, HOPS)],
+                "an older seqno does not answer the request"
+            );
+            drain_updates(&mut r);
+
+            send_updates(
+                &mut r,
+                t0,
+                iface,
+                NEIGHBOUR_1_ADDR,
+                ORIGIN_1,
+                &[UpdateTlv::v6(PLEN, &PREFIX_A_WIRE, 100).seqno(NEWER_SEQNO)],
+            );
+            assert_eq!(pending_requests(&r), alloc::vec![]);
+            assert_eq!(
+                answers(&mut r),
+                reply_on(iface),
+                "the reply goes to every neighbour on the interface the request came in on"
             );
         }
     }

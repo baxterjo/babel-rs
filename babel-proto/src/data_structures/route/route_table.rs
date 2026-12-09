@@ -4,7 +4,6 @@ use crate::data_structures::route::RouteError;
 use crate::data_structures::route::route_entry::Route;
 use crate::data_structures::source::SourceIndex;
 use crate::data_structures::updates::UpdateQueue;
-use crate::data_types::destination::RouteDestination;
 use crate::data_types::seqno::SeqNo;
 use crate::data_types::{Address, Interval};
 use crate::extension::address::AddressExt;
@@ -150,25 +149,6 @@ where
         let mut iter = self
             .inner
             .iter()
-            .filter(|r| r.selected && r.destination() == destination);
-        let out = iter.next();
-        // This is a good spot to assert that only one route is selected for a given destination on
-        // non-optimized builds.
-        debug_assert!(
-            iter.next().is_none(),
-            "There should only be one selected route for a destination."
-        );
-        out
-    }
-
-    /// Gets the selected route for the given destination.
-    pub(crate) fn get_selected_mut(
-        &mut self,
-        destination: &RouteDestination<A>,
-    ) -> Option<&mut Route<A>> {
-        let mut iter = self
-            .inner
-            .iter_mut()
             .filter(|r| r.selected && r.destination() == destination);
         let out = iter.next();
         // This is a good spot to assert that only one route is selected for a given destination on

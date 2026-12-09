@@ -1,0 +1,3 @@
+[submodule "babeld"]
+	path = babeld
+	url = git@github.com:jech/babeld.git

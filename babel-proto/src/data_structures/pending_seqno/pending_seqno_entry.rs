@@ -1,10 +1,16 @@
+use crate::data_structures::interface::InterfaceHandle;
 use crate::data_structures::neighbour::NeighbourIndex;
+use crate::data_types::RouterId;
 use crate::data_types::address::Address;
+use crate::data_types::destination::RouteDestination;
 use crate::data_types::seqno::SeqNo;
-use crate::data_types::{Interval, RouterId};
 use crate::extension::address::AddressExt;
 use crate::utils::storage::InternallyKeyed;
-use crate::utils::{Instant, Timer};
+use crate::utils::{Duration, Instant, Timer};
+
+/// How long a forwarded request is remembered: long enough to relay the reply to it and to
+/// recognise the requests it makes redundant. babeld's `REQUEST_TIMEOUT`.
+pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(65);
 
 /// 3.2.7-1: [...] This table is indexed by triples of the form (prefix, plen, router-id) [...]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -15,19 +21,27 @@ pub struct SeqnoRequestIndex<A: AddressExt> {
     router_id: RouterId,
 }
 
-#[derive(Debug)]
-#[cfg_attr(feature = "defmt", derive(defmt::Format))]
-enum TryCounter {
-    FirstGo(u8),
-    Retry(u8),
+impl<A: AddressExt> SeqnoRequestIndex<A> {
+    pub(crate) fn new(destination: &RouteDestination<A>, router_id: RouterId) -> Self {
+        Self {
+            prefix: *destination.prefix(),
+            prefix_len: *destination.prefix_len(),
+            router_id,
+        }
+    }
 }
+
 /// 3.2.7-1: The table of pending seqno requests contains a list of seqno requests that the local
-///
 /// node has sent (either because they have been originated locally, or because they were forwarded)
 /// and to which no reply has been received yet. This table is indexed by triples of the form
 /// (prefix, plen, router-id) (see [`SeqnoRequestIndex`]), and every entry in this table contains
 /// the following data:
-#[derive(Debug)]
+///
+/// Only forwarded requests are recorded, and they are kept the way babeld keeps them (its
+/// `struct resend`): a forwarded request is sent once and never resent — the requester resends
+/// its own — so in place of 3.2.7's retry counter an entry only remembers when it was last
+/// recorded, and is dropped [`REQUEST_TIMEOUT`] after that.
+#[derive(Debug, Clone, Copy)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub struct SeqnoRequest<A: AddressExt> {
     /// 3.2.7-2.1: the prefix [...] being requested
@@ -37,41 +51,46 @@ pub struct SeqnoRequest<A: AddressExt> {
     /// 3.2.7-2.1: the [...] router-id [...] being requested
     router_id: RouterId,
     /// 3.2.7-2.1: the [...] seqno being requested
-    pub(crate) seqno: SeqNo,
+    seqno: SeqNo,
     /// 3.2.7-2.2: the neighbour, if any, on behalf of which we are forwarding this request
-    pub(crate) neighbour: Option<NeighbourIndex<A>>,
-    /// 3.2.7-2.3: a small integer indicating the number of times that this request will be resent
-    /// if it remains unsatisfied
-    pub(crate) retries: TryCounter,
-
+    ///
+    /// Kept the way babeld keeps it: as the interface the request arrived on rather than the
+    /// neighbour that sent it. `None` once requests for the same entry have arrived on different
+    /// interfaces, which widens the reply to every interface.
+    reply_on: Option<InterfaceHandle>,
     /// 3.2.7-3: There is one timer associated with each pending seqno request; it governs both the
     /// resending of requests and their expiry
-    pub(crate) retry_timer: Timer,
-
-    /// The original hop count from this seqno request.
+    ///
+    /// Restarted every time the request is recorded, and the entry expires when it runs out.
+    expiry: Timer,
+    /// The neighbour the request is still to be forwarded to, `None` once it has been sent.
+    send_to: Option<NeighbourIndex<A>>,
+    /// The Hop Count the forwarded request goes out with.
+    ///
+    /// 3.8.1.2: a forwarded request is sent "with the hop count decreased by one", so this is
+    /// already one less than the Hop Count it arrived with.
     hop_count: u8,
 }
 
 impl<A: AddressExt> SeqnoRequest<A> {
-    pub(crate) fn new(
+    /// A request that arrived from `requester` and is forwarded to `next_hop` on the next poll.
+    pub(crate) fn forwarded(
         now: Instant,
-        prefix: Address<A>,
-        prefix_len: u8,
+        destination: RouteDestination<A>,
         router_id: RouterId,
         seqno: SeqNo,
-        neighbour: Option<NeighbourIndex<A>>,
-        retries: u8,
-        retry_interval: Interval,
+        requester: NeighbourIndex<A>,
+        next_hop: NeighbourIndex<A>,
         hop_count: u8,
     ) -> Self {
         Self {
-            prefix,
-            prefix_len,
+            prefix: *destination.prefix(),
+            prefix_len: *destination.prefix_len(),
             router_id,
             seqno,
-            neighbour,
-            retries: TryCounter::FirstGo(retries.min(3)),
-            retry_timer: Timer::eager_from_interval(now, retry_interval),
+            reply_on: Some(requester.iface),
+            expiry: Timer::from_duration(now, REQUEST_TIMEOUT),
+            send_to: Some(next_hop),
             hop_count,
         }
     }
@@ -88,8 +107,81 @@ impl<A: AddressExt> SeqnoRequest<A> {
         &self.router_id
     }
 
+    pub(crate) fn seqno(&self) -> &SeqNo {
+        &self.seqno
+    }
+
+    /// The interface the reply goes out on, or `None` for every interface.
+    pub(crate) fn reply_on(&self) -> &Option<InterfaceHandle> {
+        &self.reply_on
+    }
+
+    /// The neighbour the request is still to be forwarded to, `None` once it has been sent.
+    pub(crate) fn send_to(&self) -> &Option<NeighbourIndex<A>> {
+        &self.send_to
+    }
+
     pub(crate) fn hop_count(&self) -> &u8 {
         &self.hop_count
+    }
+
+    pub(crate) fn expiry(&self) -> &Timer {
+        &self.expiry
+    }
+
+    pub(crate) fn is_expired(&self, now: Instant) -> bool {
+        self.expiry.is_finished(now)
+    }
+
+    /// Records the request again, as babeld's `record_resend` does for one it already holds.
+    ///
+    /// The incoming request is forwarded afresh, so its next hop and Hop Count replace the old
+    /// ones, and the expiry restarts. The seqno is the newer of the two. A request that arrived on
+    /// another interface widens the reply to every interface.
+    pub(crate) fn refresh(&mut self, incoming: Self) {
+        if self.seqno < incoming.seqno {
+            self.seqno = incoming.seqno;
+        }
+        if self.reply_on != incoming.reply_on {
+            self.reply_on = None;
+        }
+        self.expiry = incoming.expiry;
+        self.send_to = incoming.send_to;
+        self.hop_count = incoming.hop_count;
+    }
+
+    /// Whether a request for `seqno` that arrived on `iface` adds nothing to this one, which is
+    /// still live.
+    ///
+    /// 3.8.1.2: redundant "if the node has recently sent a request with the same prefix,
+    /// router-id, and a seqno that is not smaller modulo 2^16". As in babeld's
+    /// `request_redundant`, a request from an interface this entry does not reply on is not
+    /// redundant: it is forwarded again so that its requester hears the reply.
+    pub(crate) fn makes_redundant(
+        &self,
+        now: Instant,
+        seqno: SeqNo,
+        iface: InterfaceHandle,
+    ) -> bool {
+        !self.is_expired(now)
+            // Two seqnos 2^15 apart do not compare, and neither is then smaller than the other.
+            && self.seqno.partial_cmp(&seqno) != Some(core::cmp::Ordering::Less)
+            && self.reply_on.is_none_or(|reply_on| reply_on == iface)
+    }
+
+    /// Whether an update from `router_id` at `seqno` answers this request.
+    ///
+    /// As in babeld's `satisfy_request`: a route from a different originator answers it as well
+    /// as one from the requested originator at a seqno no smaller (modulo 2^16) than requested.
+    pub(crate) fn is_satisfied_by(&self, router_id: RouterId, seqno: SeqNo) -> bool {
+        // Two seqnos 2^15 apart do not compare, and neither is then smaller than the other.
+        router_id != self.router_id
+            || seqno.partial_cmp(&self.seqno) != Some(core::cmp::Ordering::Less)
+    }
+
+    /// Records that the request was forwarded.
+    pub(crate) fn mark_sent(&mut self) {
+        self.send_to = None;
     }
 }
 

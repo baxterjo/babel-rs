@@ -429,13 +429,6 @@ impl<'a> PacketWriterStep<'a, Ready> {
     /// [4.6.11](https://datatracker.ietf.org/doc/html/rfc8966#name-seqno-request) forbids address
     /// compression here too. Nor is anything else checked: AE 0 and a Hop Count of 0 are both
     /// written as handed over, so the tests can send the requests the receiver has to reject.
-    ///
-    /// Nothing in the router originates or forwards a seqno request yet; this exists so the tests
-    /// for the receiving half of
-    /// [Section 3.8.1.2](https://datatracker.ietf.org/doc/html/rfc8966#name-seqno-requests) can
-    /// frame one with the same writer every other packet goes through. Drop the `cfg` when the
-    /// router learns to send one.
-    #[cfg(test)]
     #[allow(
         clippy::too_many_arguments,
         reason = "one argument per field of the TLV"
