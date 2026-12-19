@@ -70,6 +70,19 @@ pub struct Route<A: AddressExt> {
     /// timer. It is initialised and reset as specified in Section
     /// [3.5.3](https://datatracker.ietf.org/doc/html/rfc8966#route-acquisition)
     pub(crate) expiry: Timer,
+
+    /// Whether this router has asked the advertising neighbour to refresh this route since its
+    /// expiry timer was last reset.
+    ///
+    /// [Section 3.8.2.3](https://datatracker.ietf.org/doc/html/rfc8966#name-preventing-routes-from-expiring)
+    /// asks for one unicast Route Request shortly before a selected route expires. This keeps it
+    /// to one per expiry cycle; an update that resets the timer clears it. It is only set once the
+    /// request is actually queued, so a request the queue had no room for is asked for again.
+    ///
+    /// The request is not retried within the cycle. The RFC asks for a single request, and
+    /// babeld's `expire_routes` does not retry either: its `route_old` request branch is preceded
+    /// by a flush of every `route_old` route, so it is never reached.
+    pub(crate) refresh_requested: bool,
 }
 
 impl<A: AddressExt> InternallyKeyed for Route<A> {
@@ -107,7 +120,17 @@ impl<A: AddressExt> Route<A> {
             next_hop,
             selected,
             expiry,
+            refresh_requested: false,
         }
+    }
+
+    /// How long before expiry a selected route asks its neighbour for a refresh, given the
+    /// fraction of the hold time after which it asks.
+    ///
+    /// A `refresh_point` of 1 or more leaves no time before expiry, so no request is ever sent.
+    pub(crate) fn refresh_threshold(&self, refresh_point: DurationMultiplier) -> Duration {
+        let hold = self.expiry.duration();
+        hold - (hold * refresh_point).min(hold)
     }
 
     pub(crate) fn destination(&self) -> &RouteDestination<A> {

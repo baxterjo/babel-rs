@@ -235,6 +235,22 @@ where
             Address::Extension(e) => AddressEncoding::Extension(e.encoding()),
         }
     }
+
+    /// The AE and Prefix field a Route Request or Seqno Request carries for this address as a
+    /// prefix of length `plen`.
+    ///
+    /// RFC 8966 [4.6.10](https://datatracker.ietf.org/doc/html/rfc8966#name-route-request) and
+    /// [4.6.11](https://datatracker.ietf.org/doc/html/rfc8966#name-seqno-request) encode the
+    /// prefix the same way: `Plen/8` rounded upwards octets, less the ones the encoding implies,
+    /// and never compressed.
+    pub(crate) fn request_prefix(&self, plen: u8) -> (AddressEncoding<A::Encoding>, &[u8]) {
+        let ae = self.encoding();
+        let wire = self.as_wire();
+        let len = usize::from(plen.div_ceil(8))
+            .saturating_sub(ae.implied_prefix_octets())
+            .min(wire.len());
+        (ae, &wire[..len])
+    }
 }
 
 impl<A: AddressExt> From<core::net::Ipv6Addr> for Address<A> {

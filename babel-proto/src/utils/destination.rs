@@ -2,6 +2,8 @@ use core::fmt::Display;
 
 use thiserror::Error;
 
+use crate::data_structures::interface::InterfaceHandle;
+use crate::data_structures::neighbour::NeighbourIndex;
 use crate::data_types::Address;
 use crate::extension::address::AddressExt;
 use crate::output::TransmitDestination;
@@ -55,14 +57,15 @@ impl<A: AddressExt> DestAddr<A> {
             _ => None,
         }
     }
-}
 
-impl<A: AddressExt> TryInto<TransmitDestination<A>> for DestAddr<A> {
-    type Error = DestinationError<A>;
-    fn try_into(self) -> Result<TransmitDestination<A>, Self::Error> {
+    /// The [`TransmitDestination`] of a packet with this destination going out on `iface`.
+    pub(crate) fn transmit_destination(
+        self,
+        iface: InterfaceHandle,
+    ) -> Result<TransmitDestination<A>, DestinationError<A>> {
         let out = match self {
-            Self::Unicast(addr) => TransmitDestination::Unicast(addr),
-            Self::Multicast => TransmitDestination::Multicast,
+            Self::Unicast(addr) => TransmitDestination::Unicast(NeighbourIndex { iface, addr }),
+            Self::Multicast => TransmitDestination::Multicast(iface),
             Self::None => {
                 return Err(DestinationError::NoDestinationSet);
             }

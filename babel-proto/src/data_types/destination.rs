@@ -1,5 +1,6 @@
 use crate::data_types::Address;
 use crate::data_types::address::AddressError;
+use crate::data_types::address_encoding::AddressEncoding;
 use crate::extension::address::AddressExt;
 use crate::packet::parser::MAX_ADDRESS_LEN;
 
@@ -34,6 +35,12 @@ impl<A: AddressExt> RouteDestination<A> {
 
     pub(crate) fn prefix_len(&self) -> &u8 {
         &self.prefix_len
+    }
+
+    /// The AE and Prefix field a Route Request or Seqno Request for this destination carries. See
+    /// [`Address::request_prefix`].
+    pub(crate) fn request_prefix(&self) -> (AddressEncoding<A::Encoding>, &[u8]) {
+        self.prefix.request_prefix(self.prefix_len)
     }
 
     pub(crate) fn contains(&self, other: &Self) -> bool {

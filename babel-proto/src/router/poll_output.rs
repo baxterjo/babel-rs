@@ -1,11 +1,12 @@
 use super::BabelRouter;
 use crate::data_structures::interface::{InterfaceError, InterfaceHandle};
+use crate::data_structures::requests::RequestKind;
 use crate::data_views::{AllRoutes, LocalOrigin};
 use crate::error::BabelError;
 use crate::extension::address::AddressExt;
 use crate::extension::parser_state::ParserStateExt;
 use crate::metric::Metric;
-use crate::output::{Output, Transmit};
+use crate::output::{Output, Transmit, TransmitDestination};
 use crate::packet::writer::ready::Ready;
 use crate::packet::writer::{PacketWriter, PacketWriterError, PacketWriterStep};
 use crate::utils::destination::DestAddr;
@@ -111,9 +112,8 @@ where
         let finished_packet = body.finish_packet()?;
 
         let output = Output::Transmit(Transmit {
-            iface: iface,
             destination: dest
-                .try_into()
+                .transmit_destination(iface)
                 .expect("Somehow built a packet with no destination?"),
             contents: finished_packet.into(),
         });
@@ -216,6 +216,18 @@ where
                 writer
             ));
 
+            // Updates were polled first, so a request goes out after whatever this router owed
+            // the link — babeld flushes its updates before sending a request. It also goes out
+            // after the multicast Hello: a receiver drops a request from a node it has no
+            // neighbour entry for, so on a new interface the Hello has to introduce this router
+            // ahead of the wildcard request riding in the same packet.
+            b_trace!("Polling for outgoing requests");
+            writer = ok_or_try_send!(self.request_queue.poll_for_requests(
+                interface,
+                &mut active_dest,
+                writer
+            ));
+
             for neighbour in self
                 .neighbor_table
                 .neighbours_mut_for_iface(interface.handle())
@@ -246,6 +258,13 @@ where
                     body: writer,
                 });
             }
+        }
+
+        // A request still waiting here is owed on an interface this poll was scoped away from (an
+        // unscoped poll that wrote nothing has room for every request). Requests are urgent, so
+        // ask to be polled again now rather than when some unrelated timer fires.
+        if self.request_queue.has_pending() {
+            next_poll = Duration::ZERO;
         }
 
         // Ideally this is dead code. But this is a backstop if the logic of output polling changes
@@ -347,6 +366,33 @@ where
             self.route_selection_due = false;
         }
 
+        // 3.8.2.3: a selected route whose updates are being lost asks the neighbour that advertised
+        // it for a refresh shortly before it expires, once per expiry cycle. This runs after route
+        // selection so that a route selected in this very tick gets its request, or its wake-up.
+        let refresh_point = self.route_table.route_refresh_point;
+        for route in self.route_table.inner.iter_mut().filter(|route| {
+            route.selected && route.advertised_metric().is_finite() && !route.refresh_requested
+        }) {
+            let Some(remaining) = route.expiry.time_remaining(now) else {
+                continue;
+            };
+            let threshold = route.refresh_threshold(refresh_point);
+            if remaining <= threshold {
+                // A request the queue had no room for is asked for again on the next poll, which
+                // comes straight away while the queue still holds requests.
+                route.refresh_requested = self.request_queue.queue(
+                    &self.iface_table,
+                    &self.neighbor_table,
+                    TransmitDestination::Unicast(*route.neighbour()),
+                    RequestKind::Route(Some(*route.destination())),
+                );
+            } else {
+                // Wake at the refresh point rather than sleeping until expiry.
+                let until = remaining - threshold;
+                next_poll = Some(next_poll.map_or(until, |cur| cur.min(until)));
+            }
+        }
+
         // Check for periodic updates
         for interface in self.iface_table.iter_mut() {
             if let Some(remaining) = interface.update_timer.time_remaining(now) {
@@ -398,7 +444,7 @@ mod test {
     use crate::metric::{KOutOfJ, RxCost};
     use crate::output::TransmitDestination;
     use crate::packet::packet_slice::PacketSlice;
-    use crate::packet::tlv::{HelloSlice, IhuSlice, Tlv, TypedTlv};
+    use crate::packet::tlv::{HelloSlice, IhuSlice, RouteRequestSlice, Tlv, TypedTlv};
     use crate::router::config::BabelRouterConfig;
 
     // Long enough that it never fires again during a test unless a test means it to, but small
@@ -571,11 +617,20 @@ mod test {
 
         let transmit = expect_transmit(router.poll_output(now).expect("poll should succeed"));
         assert_eq!(
-            transmit.iface, handle,
+            *transmit.destination.iface(),
+            handle,
             "expected the mandatory initial hello"
         );
 
         handle
+    }
+
+    /// Where a unicast packet to `address` on `iface` goes.
+    fn unicast_to(iface: InterfaceHandle, address: Ipv6Addr) -> TransmitDestination<NoExtension> {
+        TransmitDestination::Unicast(NeighbourIndex {
+            iface,
+            addr: address.into(),
+        })
     }
 
     /// Borrows a neighbour the router already knows about.
@@ -634,14 +689,58 @@ mod test {
 
             let transmit = expect_transmit(r.poll_output(t0).expect("poll should succeed"));
 
-            assert_eq!(transmit.iface, handle);
-            assert_eq!(transmit.destination, TransmitDestination::Multicast);
-            assert_eq!(tlv_types(&transmit.contents), vec![HelloSlice::TYPE_ID]);
+            assert_eq!(*transmit.destination.iface(), handle);
+            assert_eq!(transmit.destination, TransmitDestination::Multicast(handle));
+            // The wildcard Route Request a new interface is born owing shares the packet.
+            assert_eq!(
+                tlv_types(&transmit.contents),
+                vec![HelloSlice::TYPE_ID, RouteRequestSlice::TYPE_ID]
+            );
 
             let hello = nth_hello(&transmit.contents, 0);
             assert!(hello.flags().is_multicast());
             assert_eq!(hello.seqno(), SeqNo(0));
             assert_eq!(hello.interval(), IFACE_INTERVAL.into());
+        }
+
+        /// The request on registration is a wildcard (AE 0, Plen 0), so the neighbours answer with
+        /// their whole routing table.
+        #[test]
+        fn a_new_interface_sends_a_wildcard_route_request() {
+            let mut r = router("node_1");
+            let t0 = Instant::from_secs(0);
+            let handle = r
+                .register_interface(t0, iface_config("iface_1", NODE_ADDR))
+                .expect("register should succeed");
+
+            let transmit = expect_transmit(r.poll_output(t0).expect("poll should succeed"));
+            assert_eq!(transmit.destination, TransmitDestination::Multicast(handle));
+            // Behind the Hello, which has to introduce this router to the receiver first.
+            let Tlv::RouteRequest(request) = nth_tlv(&transmit.contents, 1) else {
+                panic!("expected a Route Request behind the Hello");
+            };
+            assert_eq!((request.ae(), request.plen()), (0, 0));
+            assert_eq!(request.prefix(0).expect("empty prefix"), &[] as &[u8]);
+
+            // It is sent once.
+            let t1 = t0 + IFACE_INTERVAL;
+            let transmit = expect_transmit(r.poll_output(t1).expect("poll should succeed"));
+            assert_eq!(tlv_types(&transmit.contents), vec![HelloSlice::TYPE_ID]);
+        }
+
+        /// An interface that prefers unicast addresses its requests to each neighbour, and a
+        /// brand new one has none to address.
+        #[test]
+        fn a_new_prefer_ucast_interface_sends_no_route_request() {
+            let mut r = router("node_1");
+            let t0 = Instant::from_secs(0);
+            let mut config = iface_config("iface_1", NODE_ADDR);
+            config.set_prefer_ucast(true);
+            r.register_interface(t0, config)
+                .expect("register should succeed");
+
+            let transmit = expect_transmit(r.poll_output(t0).expect("poll should succeed"));
+            assert_eq!(tlv_types(&transmit.contents), vec![HelloSlice::TYPE_ID]);
         }
 
         #[test]
@@ -661,7 +760,7 @@ mod test {
 
             let t1 = t0 + IFACE_INTERVAL;
             let transmit = expect_transmit(r.poll_output(t1).expect("poll should succeed"));
-            assert_eq!(transmit.iface, handle);
+            assert_eq!(*transmit.destination.iface(), handle);
 
             let hello = nth_hello(&transmit.contents, 0);
             assert_eq!(hello.seqno(), SeqNo(1));
@@ -679,10 +778,10 @@ mod test {
                 .expect("register should succeed");
 
             let first = expect_transmit(r.poll_output(t0).expect("poll should succeed"));
-            assert_eq!(first.iface, handle_a);
+            assert_eq!(*first.destination.iface(), handle_a);
 
             let second = expect_transmit(r.poll_output(t0).expect("poll should succeed"));
-            assert_eq!(second.iface, handle_b);
+            assert_eq!(*second.destination.iface(), handle_b);
 
             expect_set_timer(r.poll_output(t0).expect("poll should succeed"));
         }
@@ -703,11 +802,11 @@ mod test {
                 r.poll_output_for_iface(t0, handle_b)
                     .expect("poll should succeed"),
             );
-            assert_eq!(transmit.iface, handle_b);
+            assert_eq!(*transmit.destination.iface(), handle_b);
 
             // iface_a was left completely untouched by the scoped poll.
             let transmit = expect_transmit(r.poll_output(t0).expect("poll should succeed"));
-            assert_eq!(transmit.iface, handle_a);
+            assert_eq!(*transmit.destination.iface(), handle_a);
         }
     }
 
@@ -753,12 +852,8 @@ mod test {
 
             let transmit = expect_transmit(r.poll_output(t0).expect("poll should succeed"));
 
-            assert_eq!(transmit.iface, iface);
-            let expected_dest: Address<_> = NEIGHBOUR_1_ADDR.into();
-            assert_eq!(
-                transmit.destination,
-                TransmitDestination::Unicast(expected_dest)
-            );
+            assert_eq!(*transmit.destination.iface(), iface);
+            assert_eq!(transmit.destination, unicast_to(iface, NEIGHBOUR_1_ADDR));
             assert_eq!(tlv_types(&transmit.contents), vec![HelloSlice::TYPE_ID]);
 
             let hello = nth_hello(&transmit.contents, 0);
@@ -788,10 +883,7 @@ mod test {
             let t1 = t0 + UCAST_INTERVAL;
             let transmit = expect_transmit(r.poll_output(t1).expect("poll should succeed"));
 
-            assert_eq!(
-                transmit.destination,
-                TransmitDestination::Unicast(NEIGHBOUR_1_ADDR.into())
-            );
+            assert_eq!(transmit.destination, unicast_to(iface, NEIGHBOUR_1_ADDR));
             assert_eq!(tlv_types(&transmit.contents), vec![HelloSlice::TYPE_ID]);
 
             let hello = nth_hello(&transmit.contents, 0);
@@ -811,16 +903,10 @@ mod test {
             // Both neighbours are owed an eager unicast Hello, but a packet only carries one
             // destination, so the second one waits.
             let first = expect_transmit(r.poll_output(t0).expect("poll should succeed"));
-            assert_eq!(
-                first.destination,
-                TransmitDestination::Unicast(NEIGHBOUR_1_ADDR.into())
-            );
+            assert_eq!(first.destination, unicast_to(iface, NEIGHBOUR_1_ADDR));
 
             let second = expect_transmit(r.poll_output(t0).expect("poll should succeed"));
-            assert_eq!(
-                second.destination,
-                TransmitDestination::Unicast(NEIGHBOUR_2_ADDR.into())
-            );
+            assert_eq!(second.destination, unicast_to(iface, NEIGHBOUR_2_ADDR));
 
             expect_set_timer(r.poll_output(t0).expect("poll should succeed"));
         }
@@ -841,11 +927,8 @@ mod test {
 
             // It's still there, untouched, for an unrestricted poll.
             let transmit = expect_transmit(r.poll_output(t0).expect("poll should succeed"));
-            assert_eq!(transmit.iface, iface_a);
-            assert_eq!(
-                transmit.destination,
-                TransmitDestination::Unicast(NEIGHBOUR_1_ADDR.into())
-            );
+            assert_eq!(*transmit.destination.iface(), iface_a);
+            assert_eq!(transmit.destination, unicast_to(iface_a, NEIGHBOUR_1_ADDR));
         }
     }
 
@@ -882,7 +965,7 @@ mod test {
                 .expect("add_neighbour should succeed");
 
             let transmit = expect_transmit(r.poll_output(t0).expect("poll should succeed"));
-            assert_eq!(transmit.destination, TransmitDestination::Multicast);
+            assert_eq!(transmit.destination, TransmitDestination::Multicast(iface));
             assert_eq!(tlv_types(&transmit.contents), vec![IhuSlice::TYPE_ID]);
 
             let ihu = nth_ihu(&transmit.contents, 0);
@@ -963,7 +1046,7 @@ mod test {
                 tlv_types(&transmit.contents),
                 vec![HelloSlice::TYPE_ID, IhuSlice::TYPE_ID]
             );
-            assert_eq!(transmit.destination, TransmitDestination::Multicast);
+            assert_eq!(transmit.destination, TransmitDestination::Multicast(iface));
         }
 
         /// AE=3 declares an 8-byte address, so the IHU has to carry exactly the 8-byte suffix.
@@ -1011,7 +1094,7 @@ mod test {
             }
 
             let transmit = expect_transmit(r.poll_output(t0).expect("poll should succeed"));
-            assert_eq!(transmit.destination, TransmitDestination::Multicast);
+            assert_eq!(transmit.destination, TransmitDestination::Multicast(iface));
             assert_eq!(
                 tlv_types(&transmit.contents),
                 vec![IhuSlice::TYPE_ID, IhuSlice::TYPE_ID]
@@ -1040,10 +1123,7 @@ mod test {
                 .expect("add_neighbour should succeed");
 
             let transmit = expect_transmit(r.poll_output(t0).expect("poll should succeed"));
-            assert_eq!(
-                transmit.destination,
-                TransmitDestination::Unicast(NEIGHBOUR_1_ADDR.into())
-            );
+            assert_eq!(transmit.destination, unicast_to(iface, NEIGHBOUR_1_ADDR));
             assert_eq!(
                 tlv_types(&transmit.contents),
                 vec![HelloSlice::TYPE_ID, IhuSlice::TYPE_ID]
@@ -1078,7 +1158,7 @@ mod test {
             );
 
             let transmit = expect_transmit(r.poll_output(t0).expect("poll should succeed"));
-            assert_eq!(transmit.iface, iface_a);
+            assert_eq!(*transmit.destination.iface(), iface_a);
         }
     }
 
@@ -1107,10 +1187,15 @@ mod test {
                 .expect("add_neighbour should succeed");
 
             let transmit = expect_transmit(r.poll_output(t0).expect("poll should succeed"));
-            assert_eq!(transmit.destination, TransmitDestination::Multicast);
+            assert_eq!(transmit.destination, TransmitDestination::Multicast(iface));
+            // With the wildcard Route Request the new interface is born owing between them.
             assert_eq!(
                 tlv_types(&transmit.contents),
-                vec![HelloSlice::TYPE_ID, IhuSlice::TYPE_ID]
+                vec![
+                    HelloSlice::TYPE_ID,
+                    RouteRequestSlice::TYPE_ID,
+                    IhuSlice::TYPE_ID
+                ]
             );
             assert!(nth_hello(&transmit.contents, 0).flags().is_multicast());
 
@@ -1168,13 +1253,17 @@ mod test {
             r.add_neighbour(t0, iface, NEIGHBOUR_1_ADDR.into())
                 .expect("add_neighbour should succeed");
 
-            // Pass 1: the mcast hello claims multicast, which the IHU is happy to share and the
-            // ucast hello is not.
+            // Pass 1: the mcast hello claims multicast, which the interface's wildcard Route
+            // Request and the IHU are happy to share and the ucast hello is not.
             let transmit = expect_transmit(r.poll_output(t0).expect("poll should succeed"));
-            assert_eq!(transmit.destination, TransmitDestination::Multicast);
+            assert_eq!(transmit.destination, TransmitDestination::Multicast(iface));
             assert_eq!(
                 tlv_types(&transmit.contents),
-                vec![HelloSlice::TYPE_ID, IhuSlice::TYPE_ID]
+                vec![
+                    HelloSlice::TYPE_ID,
+                    RouteRequestSlice::TYPE_ID,
+                    IhuSlice::TYPE_ID
+                ]
             );
 
             // Pass 2, same `now`: the ucast hello's timer was never touched, so it fires on the
@@ -1182,10 +1271,7 @@ mod test {
             let transmit = expect_transmit(r.poll_output(t0).expect("poll should succeed"));
             assert_eq!(tlv_types(&transmit.contents), vec![HelloSlice::TYPE_ID]);
             assert!(nth_hello(&transmit.contents, 0).flags().is_unicast());
-            assert_eq!(
-                transmit.destination,
-                TransmitDestination::Unicast(NEIGHBOUR_1_ADDR.into())
-            );
+            assert_eq!(transmit.destination, unicast_to(iface, NEIGHBOUR_1_ADDR));
 
             // Pass 3: everything drained.
             expect_set_timer(r.poll_output(t0).expect("poll should succeed"));
@@ -1206,9 +1292,13 @@ mod test {
                     .expect("poll should succeed"),
             );
 
-            // 4 byte packet header + 2 byte TLV header + 6 byte hello body.
-            assert_eq!(transmit.contents.len(), 12);
-            assert_eq!(tlv_types(&transmit.contents), vec![HelloSlice::TYPE_ID]);
+            // 4 byte packet header + 2 byte TLV header + 6 byte hello body + 4 byte wildcard Route
+            // Request.
+            assert_eq!(transmit.contents.len(), 16);
+            assert_eq!(
+                tlv_types(&transmit.contents),
+                vec![HelloSlice::TYPE_ID, RouteRequestSlice::TYPE_ID]
+            );
         }
 
         /// With nothing written yet there is no destination to send to and no partial packet worth
@@ -1246,19 +1336,61 @@ mod test {
             r.add_neighbour(t0, iface, NEIGHBOUR_1_ADDR.into())
                 .expect("add_neighbour should succeed");
 
-            // 4 byte packet header + 2 byte TLV header + 6 byte hello body, and not one byte more
-            // for the IHU that would otherwise bundle in behind it.
-            let mut buf = [0u8; 12];
+            // 4 byte packet header + 2 byte TLV header + 6 byte hello body + 4 byte wildcard Route
+            // Request, and not one byte more for the IHU that would otherwise bundle in behind
+            // them.
+            let mut buf = [0u8; 16];
             let transmit = expect_transmit(
                 r.poll_output_with_buf(t0, &mut buf[..])
                     .expect("poll should succeed"),
             );
-            assert_eq!(transmit.destination, TransmitDestination::Multicast);
-            assert_eq!(tlv_types(&transmit.contents), vec![HelloSlice::TYPE_ID]);
+            assert_eq!(transmit.destination, TransmitDestination::Multicast(iface));
+            assert_eq!(
+                tlv_types(&transmit.contents),
+                vec![HelloSlice::TYPE_ID, RouteRequestSlice::TYPE_ID]
+            );
 
             // The IHU was never written, so it is still owed on the next poll.
             let transmit = expect_transmit(r.poll_output(t0).expect("poll should succeed"));
             assert_eq!(tlv_types(&transmit.contents), vec![IhuSlice::TYPE_ID]);
+        }
+
+        /// A request owed on another interface is urgent, so a poll scoped away from it asks to be
+        /// polled again straight away rather than reporting the next unrelated timer.
+        #[test]
+        fn a_request_owed_on_another_interface_asks_for_an_immediate_poll() {
+            let mut r = router("node_1");
+            let t0 = Instant::from_secs(0);
+            let iface_a = drained_iface(&mut r, t0, "iface_a", NODE_ADDR);
+            let iface_b = drained_iface(&mut r, t0, "iface_b", NEIGHBOUR_2_ADDR);
+            assert!(r.request_queue.queue(
+                &r.iface_table,
+                &r.neighbor_table,
+                TransmitDestination::Multicast(iface_a),
+                RequestKind::Route(None),
+            ));
+
+            let wait = expect_set_timer(
+                r.poll_output_for_iface(t0, iface_b)
+                    .expect("poll should succeed"),
+            );
+            assert_eq!(wait, Duration::ZERO);
+
+            let transmit = expect_transmit(
+                r.poll_output_for_iface(t0, iface_a)
+                    .expect("poll should succeed"),
+            );
+            assert_eq!(
+                tlv_types(&transmit.contents),
+                vec![RouteRequestSlice::TYPE_ID]
+            );
+
+            // Nothing is owed any more, so the wake-up is a real timer again.
+            let wait = expect_set_timer(
+                r.poll_output_for_iface(t0, iface_b)
+                    .expect("poll should succeed"),
+            );
+            assert!(wait > Duration::ZERO);
         }
 
         /// Scoping a poll to a handle that was never registered matches no interface. Answering

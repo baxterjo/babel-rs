@@ -30,6 +30,18 @@ pub struct NeighbourIndex<A: AddressExt> {
     pub(crate) addr: Address<A>,
 }
 
+impl<A: AddressExt> NeighbourIndex<A> {
+    /// The interface the neighbour was heard on.
+    pub fn iface(&self) -> &InterfaceHandle {
+        &self.iface
+    }
+
+    /// The neighbour's address on that interface.
+    pub fn addr(&self) -> &Address<A> {
+        &self.addr
+    }
+}
+
 impl<A: AddressExt> core::fmt::Display for NeighbourIndex<A> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(f, "{} via {}", self.iface, self.addr)

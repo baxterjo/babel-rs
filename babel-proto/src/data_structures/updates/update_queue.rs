@@ -589,7 +589,7 @@ mod test {
     use crate::data_types::{Address, Interval, RouterId};
     use crate::extension::NoExtension;
     use crate::metric::Metric;
-    use crate::router::config::DEFAULT_ROUTE_EXPIRY_TIME;
+    use crate::router::config::{DEFAULT_ROUTE_EXPIRY_TIME, DEFAULT_ROUTE_REFRESH_POINT};
     use crate::utils::destination::DestAddr;
     use crate::utils::{Duration, Instant};
 
@@ -656,7 +656,11 @@ mod test {
     fn empty_tables() -> Tables<'static> {
         Tables {
             originated: OriginatedRouteTable::new_with_storage(Vec::new()),
-            routes: RouteTable::new_with_storage(Vec::new(), DEFAULT_ROUTE_EXPIRY_TIME),
+            routes: RouteTable::new_with_storage(
+                Vec::new(),
+                DEFAULT_ROUTE_EXPIRY_TIME,
+                DEFAULT_ROUTE_REFRESH_POINT,
+            ),
             updates: UpdateQueue::new_with_storage(Vec::new()),
         }
     }

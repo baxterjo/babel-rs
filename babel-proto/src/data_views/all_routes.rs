@@ -517,7 +517,7 @@ mod test {
     use crate::data_types::seqno::SeqNo;
     use crate::data_types::{Interval, RouterId};
     use crate::extension::NoExtension;
-    use crate::router::config::DEFAULT_ROUTE_EXPIRY_TIME;
+    use crate::router::config::{DEFAULT_ROUTE_EXPIRY_TIME, DEFAULT_ROUTE_REFRESH_POINT};
     use crate::utils::{Duration, Instant};
 
     /// Long enough that nothing expires mid-test, still inside the Timer bound.
@@ -611,7 +611,11 @@ mod test {
     #[test]
     fn merges_destinations_across_both_tables() {
         let mut originated = OriginatedRouteTable::new_with_storage(Vec::new());
-        let mut learned = RouteTable::new_with_storage(Vec::new(), DEFAULT_ROUTE_EXPIRY_TIME);
+        let mut learned = RouteTable::new_with_storage(
+            Vec::new(),
+            DEFAULT_ROUTE_EXPIRY_TIME,
+            DEFAULT_ROUTE_REFRESH_POINT,
+        );
 
         // DEST_A: originated only. DEST_B: both. DEST_C: learned only.
         insert_originated(&mut originated, DEST_A, "eth0");
@@ -646,8 +650,11 @@ mod test {
         let mut originated_storage: [Option<OriginatedRoute<NoExtension>>; 3] = [const { None }; 3];
         let mut learned_storage: [Option<Route<NoExtension>>; 3] = [const { None }; 3];
         let mut originated = OriginatedRouteTable::new_with_storage(&mut originated_storage[..]);
-        let mut learned =
-            RouteTable::new_with_storage(&mut learned_storage[..], DEFAULT_ROUTE_EXPIRY_TIME);
+        let mut learned = RouteTable::new_with_storage(
+            &mut learned_storage[..],
+            DEFAULT_ROUTE_EXPIRY_TIME,
+            DEFAULT_ROUTE_REFRESH_POINT,
+        );
         insert_originated(&mut originated, DEST_A, "eth0");
         insert_learned(&mut learned, DEST_B, NEIGHBOUR_1);
 
@@ -666,7 +673,11 @@ mod test {
     #[test]
     fn select_spans_both_tables() {
         let mut originated = OriginatedRouteTable::new_with_storage(Vec::new());
-        let mut learned = RouteTable::new_with_storage(Vec::new(), DEFAULT_ROUTE_EXPIRY_TIME);
+        let mut learned = RouteTable::new_with_storage(
+            Vec::new(),
+            DEFAULT_ROUTE_EXPIRY_TIME,
+            DEFAULT_ROUTE_REFRESH_POINT,
+        );
         insert_originated(&mut originated, DEST_A, "eth0");
         insert_learned(&mut learned, DEST_A, NEIGHBOUR_1);
 
@@ -714,7 +725,11 @@ mod test {
     #[test]
     fn a_destination_only_originated_is_chosen() {
         let mut originated = OriginatedRouteTable::new_with_storage(Vec::new());
-        let mut learned = RouteTable::new_with_storage(Vec::new(), DEFAULT_ROUTE_EXPIRY_TIME);
+        let mut learned = RouteTable::new_with_storage(
+            Vec::new(),
+            DEFAULT_ROUTE_EXPIRY_TIME,
+            DEFAULT_ROUTE_REFRESH_POINT,
+        );
         insert_originated(&mut originated, DEST_A, "eth0");
 
         let mut all = AllRoutesMut::new(&mut originated, &mut learned);
@@ -733,7 +748,11 @@ mod test {
     #[test]
     fn originated_and_learned_routes_compete_on_metric() {
         let mut originated = OriginatedRouteTable::new_with_storage(Vec::new());
-        let mut learned = RouteTable::new_with_storage(Vec::new(), DEFAULT_ROUTE_EXPIRY_TIME);
+        let mut learned = RouteTable::new_with_storage(
+            Vec::new(),
+            DEFAULT_ROUTE_EXPIRY_TIME,
+            DEFAULT_ROUTE_REFRESH_POINT,
+        );
         // Every learned route here has a metric of 10.
         // DEST_A: originated at 0 beats learned at 10.
         // DEST_B: originated at 10 ties learned at 10, and wins the tie.
@@ -763,7 +782,11 @@ mod test {
     #[test]
     fn an_infinite_originated_route_is_not_chosen() {
         let mut originated = OriginatedRouteTable::new_with_storage(Vec::new());
-        let mut learned = RouteTable::new_with_storage(Vec::new(), DEFAULT_ROUTE_EXPIRY_TIME);
+        let mut learned = RouteTable::new_with_storage(
+            Vec::new(),
+            DEFAULT_ROUTE_EXPIRY_TIME,
+            DEFAULT_ROUTE_REFRESH_POINT,
+        );
         insert_originated_with_metric(&mut originated, DEST_A, "eth0", Metric::INFINITY);
         insert_learned(&mut learned, DEST_A, NEIGHBOUR_1);
 
@@ -783,7 +806,11 @@ mod test {
     #[test]
     fn choose_reports_the_previous_selection_and_changes_nothing() {
         let mut originated = OriginatedRouteTable::new_with_storage(Vec::new());
-        let mut learned = RouteTable::new_with_storage(Vec::new(), DEFAULT_ROUTE_EXPIRY_TIME);
+        let mut learned = RouteTable::new_with_storage(
+            Vec::new(),
+            DEFAULT_ROUTE_EXPIRY_TIME,
+            DEFAULT_ROUTE_REFRESH_POINT,
+        );
         insert_originated_with_metric(&mut originated, DEST_A, "eth0", Metric::from(0));
         insert_learned(&mut learned, DEST_A, NEIGHBOUR_1);
 

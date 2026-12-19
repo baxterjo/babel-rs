@@ -12,6 +12,13 @@ pub const DEFAULT_UPDATE_INTERVAL: Interval = Interval::from_duration(Duration::
 /// Recommended route expiry time as defined [Appendix B.](https://datatracker.ietf.org/doc/html/rfc8966#section-appendix.b-4.10)
 pub const DEFAULT_ROUTE_EXPIRY_TIME: DurationMultiplier = DurationMultiplier::new(7, 2);
 
+/// The fraction of a selected route's hold time after which it asks the neighbour that advertised
+/// it for a refresh
+/// ([Section 3.8.2.3](https://datatracker.ietf.org/doc/html/rfc8966#name-preventing-routes-from-expiring)).
+///
+/// The RFC only says "shortly before" the route expires. 7/8 is babeld's `route_old`.
+pub const DEFAULT_ROUTE_REFRESH_POINT: DurationMultiplier = DurationMultiplier::new(7, 8);
+
 /// Config for the router.
 pub struct BabelRouterConfig {
     pub(crate) id: RouterId,
@@ -20,6 +27,7 @@ pub struct BabelRouterConfig {
     pub(crate) update_interval: Interval,
     pub(crate) starting_seqno: SeqNo,
     pub(crate) route_expiry_multiplier: DurationMultiplier,
+    pub(crate) route_refresh_point: DurationMultiplier,
 }
 
 impl BabelRouterConfig {
@@ -35,6 +43,7 @@ impl BabelRouterConfig {
             starting_seqno: SeqNo(0),
             update_interval: DEFAULT_UPDATE_INTERVAL,
             route_expiry_multiplier: DEFAULT_ROUTE_EXPIRY_TIME,
+            route_refresh_point: DEFAULT_ROUTE_REFRESH_POINT,
         }
     }
 
@@ -63,6 +72,18 @@ impl BabelRouterConfig {
     /// expiry.
     pub fn set_route_expiry(&mut self, multiplier: DurationMultiplier) {
         self.route_expiry_multiplier = multiplier;
+    }
+
+    /// Sets the fraction of a selected route's hold time after which this router asks the
+    /// neighbour that advertised it for a refresh. Default is [`DEFAULT_ROUTE_REFRESH_POINT`]
+    /// (7/8).
+    ///
+    /// The request is a unicast Route Request, sent once per expiry cycle, so a route whose updates
+    /// are being lost gets a chance to be refreshed before it expires
+    /// ([Section 3.8.2.3](https://datatracker.ietf.org/doc/html/rfc8966#name-preventing-routes-from-expiring)).
+    /// A point of 1 or more never comes before expiry, which turns these requests off.
+    pub fn set_route_refresh_point(&mut self, point: DurationMultiplier) {
+        self.route_refresh_point = point;
     }
 
     /// Sets the starting seqno of the router. Default is 0.
