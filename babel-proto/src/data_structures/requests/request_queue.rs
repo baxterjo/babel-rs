@@ -1,8 +1,9 @@
 use crate::data_structures::interface::{Interface, InterfaceTable};
 use crate::data_structures::neighbour::NeighbourTable;
-use crate::data_structures::requests::{OutgoingRequest, RequestKind, RequestTarget};
+use crate::data_structures::requests::{OutgoingRequest, RequestKind};
 use crate::data_types::address_encoding::AddressEncoding;
 use crate::extension::address::AddressExt;
+use crate::output::TransmitDestination;
 use crate::packet::writer::ready::Ready;
 use crate::packet::writer::{PacketWriterError, PacketWriterStep};
 use crate::utils::destination::DestAddr;
@@ -46,18 +47,18 @@ impl<'storage, A: AddressExt> RequestQueue<'storage, A> {
         &mut self,
         interfaces: &InterfaceTable<A>,
         neighbours: &NeighbourTable<A>,
-        target: RequestTarget<A>,
+        target: TransmitDestination<A>,
         kind: RequestKind<A>,
     ) -> bool {
         match target {
-            RequestTarget::Multicast(handle) => {
+            TransmitDestination::Multicast(handle) => {
                 let Some(interface) = interfaces.inner.get_by_key(&handle) else {
                     b_debug!("Request for unknown interface dropped - {:?}", handle);
                     return false;
                 };
                 self.queue_multicast(interface, neighbours, kind)
             }
-            RequestTarget::Unicast(_) => self.insert(OutgoingRequest { target, kind }),
+            TransmitDestination::Unicast(_) => self.insert(OutgoingRequest { target, kind }),
         }
     }
 
@@ -84,7 +85,7 @@ impl<'storage, A: AddressExt> RequestQueue<'storage, A> {
     ) -> bool {
         if !interface.prefer_ucast {
             return self.insert(OutgoingRequest {
-                target: RequestTarget::Multicast(interface.key()),
+                target: TransmitDestination::Multicast(interface.key()),
                 kind,
             });
         }
@@ -92,7 +93,7 @@ impl<'storage, A: AddressExt> RequestQueue<'storage, A> {
         let mut owed = true;
         for neighbour in neighbours.neighbours_for_iface(interface.handle()) {
             owed &= self.insert(OutgoingRequest {
-                target: RequestTarget::Unicast(neighbour.key()),
+                target: TransmitDestination::Unicast(neighbour.key()),
                 kind,
             });
         }
@@ -338,7 +339,7 @@ mod test {
         queue: &mut Queue,
         interfaces: &Interfaces,
         neighbours: &Neighbours,
-        target: RequestTarget<NoExtension>,
+        target: TransmitDestination<NoExtension>,
         kind: RequestKind<NoExtension>,
     ) {
         assert!(queue.queue(interfaces, neighbours, target, kind), "queued");
@@ -352,7 +353,7 @@ mod test {
             &mut queue,
             &interfaces,
             &neighbours,
-            RequestTarget::Multicast(handle(IFACE_1)),
+            TransmitDestination::Multicast(handle(IFACE_1)),
             RequestKind::Route(None),
         );
 
@@ -392,7 +393,7 @@ mod test {
                 &mut queue,
                 &interfaces,
                 &neighbours,
-                RequestTarget::Multicast(handle(IFACE_1)),
+                TransmitDestination::Multicast(handle(IFACE_1)),
                 RequestKind::Route(Some(destination)),
             );
 
@@ -415,7 +416,7 @@ mod test {
                 &mut queue,
                 &interfaces,
                 &neighbours,
-                RequestTarget::Multicast(handle(IFACE_1)),
+                TransmitDestination::Multicast(handle(IFACE_1)),
                 RequestKind::Route(None),
             );
         }
@@ -432,7 +433,7 @@ mod test {
             &mut queue,
             &interfaces,
             &neighbours,
-            RequestTarget::Multicast(handle(IFACE_1)),
+            TransmitDestination::Multicast(handle(IFACE_1)),
             RequestKind::Route(None),
         );
 
@@ -440,8 +441,8 @@ mod test {
         assert_eq!(
             targets,
             [
-                RequestTarget::Unicast(nbr(IFACE_1, NEIGHBOUR_1)),
-                RequestTarget::Unicast(nbr(IFACE_1, NEIGHBOUR_2)),
+                TransmitDestination::Unicast(nbr(IFACE_1, NEIGHBOUR_1)),
+                TransmitDestination::Unicast(nbr(IFACE_1, NEIGHBOUR_2)),
             ]
         );
     }
@@ -455,7 +456,7 @@ mod test {
                 &mut queue,
                 &interfaces,
                 &neighbours,
-                RequestTarget::Unicast(nbr(IFACE_1, addr)),
+                TransmitDestination::Unicast(nbr(IFACE_1, addr)),
                 RequestKind::Route(None),
             );
         }
@@ -479,7 +480,7 @@ mod test {
             &mut queue,
             &interfaces,
             &neighbours,
-            RequestTarget::Unicast(nbr(IFACE_1, NEIGHBOUR_1)),
+            TransmitDestination::Unicast(nbr(IFACE_1, NEIGHBOUR_1)),
             RequestKind::Route(None),
         );
 
@@ -500,7 +501,7 @@ mod test {
             &mut queue,
             &interfaces,
             &neighbours,
-            RequestTarget::Multicast(handle(IFACE_1)),
+            TransmitDestination::Multicast(handle(IFACE_1)),
             RequestKind::Route(None),
         );
 
@@ -519,8 +520,8 @@ mod test {
         assert_eq!(
             targets,
             [
-                RequestTarget::Multicast(handle(IFACE_1)),
-                RequestTarget::Multicast(handle(IFACE_2)),
+                TransmitDestination::Multicast(handle(IFACE_1)),
+                TransmitDestination::Multicast(handle(IFACE_2)),
             ]
         );
     }
@@ -541,7 +542,7 @@ mod test {
         let (interfaces, neighbours) = tables(false);
         let mut storage: [Option<OutgoingRequest<NoExtension>>; 1] = [None];
         let mut queue = RequestQueue::new_with_storage(&mut storage[..]);
-        let refresh = RequestTarget::Unicast(nbr(IFACE_1, NEIGHBOUR_1));
+        let refresh = TransmitDestination::Unicast(nbr(IFACE_1, NEIGHBOUR_1));
         let kind = RequestKind::Route(None);
 
         assert!(queue.queue(&interfaces, &neighbours, refresh, kind));
@@ -553,7 +554,7 @@ mod test {
             !queue.queue(
                 &interfaces,
                 &neighbours,
-                RequestTarget::Unicast(nbr(IFACE_1, NEIGHBOUR_2)),
+                TransmitDestination::Unicast(nbr(IFACE_1, NEIGHBOUR_2)),
                 kind,
             ),
             "a full queue drops the request"
@@ -562,7 +563,7 @@ mod test {
             !queue.queue(
                 &interfaces,
                 &neighbours,
-                RequestTarget::Multicast(handle("eth9")),
+                TransmitDestination::Multicast(handle("eth9")),
                 kind,
             ),
             "an unknown interface drops the request"
@@ -579,7 +580,7 @@ mod test {
             &mut queue,
             &interfaces,
             &neighbours,
-            RequestTarget::Multicast(handle(IFACE_1)),
+            TransmitDestination::Multicast(handle(IFACE_1)),
             RequestKind::Route(None),
         );
         assert!(queue.has_pending());

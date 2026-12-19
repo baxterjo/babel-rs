@@ -13,7 +13,7 @@ use crate::data_structures::originated_route::originated_route_entry::{
 use crate::data_structures::originated_route::originated_route_table::OriginatedRouteTable;
 use crate::data_structures::pending_seqno::pending_seqno_entry::SeqnoRequest;
 use crate::data_structures::pending_seqno::pending_seqno_table::PendingSeqnoRequestTable;
-use crate::data_structures::requests::{OutgoingRequest, RequestKind, RequestQueue, RequestTarget};
+use crate::data_structures::requests::{OutgoingRequest, RequestKind, RequestQueue};
 use crate::data_structures::route::{Route, RouteTable};
 use crate::data_structures::source::{Source, SourceTable};
 use crate::data_structures::updates::{Update, UpdateQueue};
@@ -25,6 +25,7 @@ use crate::extension::address::AddressExt;
 use crate::extension::parser_state::ParserStateExt;
 use crate::extension::{NoExtension, NoStateExtension};
 use crate::metric::Metric;
+use crate::output::TransmitDestination;
 use crate::router::config::BabelRouterConfig;
 use crate::utils::{Instant, ManagedSlice};
 
@@ -192,7 +193,7 @@ where
         let _ = self.request_queue.queue(
             &self.iface_table,
             &self.neighbor_table,
-            RequestTarget::Multicast(handle),
+            TransmitDestination::Multicast(handle),
             RequestKind::Route(None),
         );
 

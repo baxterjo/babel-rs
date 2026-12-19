@@ -1,12 +1,12 @@
 use super::BabelRouter;
 use crate::data_structures::interface::{InterfaceError, InterfaceHandle};
-use crate::data_structures::requests::{RequestKind, RequestTarget};
+use crate::data_structures::requests::RequestKind;
 use crate::data_views::{AllRoutes, LocalOrigin};
 use crate::error::BabelError;
 use crate::extension::address::AddressExt;
 use crate::extension::parser_state::ParserStateExt;
 use crate::metric::Metric;
-use crate::output::{Output, Transmit};
+use crate::output::{Output, Transmit, TransmitDestination};
 use crate::packet::writer::ready::Ready;
 use crate::packet::writer::{PacketWriter, PacketWriterError, PacketWriterStep};
 use crate::utils::destination::DestAddr;
@@ -112,9 +112,8 @@ where
         let finished_packet = body.finish_packet()?;
 
         let output = Output::Transmit(Transmit {
-            iface: iface,
             destination: dest
-                .try_into()
+                .transmit_destination(iface)
                 .expect("Somehow built a packet with no destination?"),
             contents: finished_packet.into(),
         });
@@ -384,7 +383,7 @@ where
                 route.refresh_requested = self.request_queue.queue(
                     &self.iface_table,
                     &self.neighbor_table,
-                    RequestTarget::Unicast(*route.neighbour()),
+                    TransmitDestination::Unicast(*route.neighbour()),
                     RequestKind::Route(Some(*route.destination())),
                 );
             } else {
@@ -618,11 +617,20 @@ mod test {
 
         let transmit = expect_transmit(router.poll_output(now).expect("poll should succeed"));
         assert_eq!(
-            transmit.iface, handle,
+            *transmit.destination.iface(),
+            handle,
             "expected the mandatory initial hello"
         );
 
         handle
+    }
+
+    /// Where a unicast packet to `address` on `iface` goes.
+    fn unicast_to(iface: InterfaceHandle, address: Ipv6Addr) -> TransmitDestination<NoExtension> {
+        TransmitDestination::Unicast(NeighbourIndex {
+            iface,
+            addr: address.into(),
+        })
     }
 
     /// Borrows a neighbour the router already knows about.
@@ -681,8 +689,8 @@ mod test {
 
             let transmit = expect_transmit(r.poll_output(t0).expect("poll should succeed"));
 
-            assert_eq!(transmit.iface, handle);
-            assert_eq!(transmit.destination, TransmitDestination::Multicast);
+            assert_eq!(*transmit.destination.iface(), handle);
+            assert_eq!(transmit.destination, TransmitDestination::Multicast(handle));
             // The wildcard Route Request a new interface is born owing shares the packet.
             assert_eq!(
                 tlv_types(&transmit.contents),
@@ -701,11 +709,12 @@ mod test {
         fn a_new_interface_sends_a_wildcard_route_request() {
             let mut r = router("node_1");
             let t0 = Instant::from_secs(0);
-            r.register_interface(t0, iface_config("iface_1", NODE_ADDR))
+            let handle = r
+                .register_interface(t0, iface_config("iface_1", NODE_ADDR))
                 .expect("register should succeed");
 
             let transmit = expect_transmit(r.poll_output(t0).expect("poll should succeed"));
-            assert_eq!(transmit.destination, TransmitDestination::Multicast);
+            assert_eq!(transmit.destination, TransmitDestination::Multicast(handle));
             // Behind the Hello, which has to introduce this router to the receiver first.
             let Tlv::RouteRequest(request) = nth_tlv(&transmit.contents, 1) else {
                 panic!("expected a Route Request behind the Hello");
@@ -751,7 +760,7 @@ mod test {
 
             let t1 = t0 + IFACE_INTERVAL;
             let transmit = expect_transmit(r.poll_output(t1).expect("poll should succeed"));
-            assert_eq!(transmit.iface, handle);
+            assert_eq!(*transmit.destination.iface(), handle);
 
             let hello = nth_hello(&transmit.contents, 0);
             assert_eq!(hello.seqno(), SeqNo(1));
@@ -769,10 +778,10 @@ mod test {
                 .expect("register should succeed");
 
             let first = expect_transmit(r.poll_output(t0).expect("poll should succeed"));
-            assert_eq!(first.iface, handle_a);
+            assert_eq!(*first.destination.iface(), handle_a);
 
             let second = expect_transmit(r.poll_output(t0).expect("poll should succeed"));
-            assert_eq!(second.iface, handle_b);
+            assert_eq!(*second.destination.iface(), handle_b);
 
             expect_set_timer(r.poll_output(t0).expect("poll should succeed"));
         }
@@ -793,11 +802,11 @@ mod test {
                 r.poll_output_for_iface(t0, handle_b)
                     .expect("poll should succeed"),
             );
-            assert_eq!(transmit.iface, handle_b);
+            assert_eq!(*transmit.destination.iface(), handle_b);
 
             // iface_a was left completely untouched by the scoped poll.
             let transmit = expect_transmit(r.poll_output(t0).expect("poll should succeed"));
-            assert_eq!(transmit.iface, handle_a);
+            assert_eq!(*transmit.destination.iface(), handle_a);
         }
     }
 
@@ -843,12 +852,8 @@ mod test {
 
             let transmit = expect_transmit(r.poll_output(t0).expect("poll should succeed"));
 
-            assert_eq!(transmit.iface, iface);
-            let expected_dest: Address<_> = NEIGHBOUR_1_ADDR.into();
-            assert_eq!(
-                transmit.destination,
-                TransmitDestination::Unicast(expected_dest)
-            );
+            assert_eq!(*transmit.destination.iface(), iface);
+            assert_eq!(transmit.destination, unicast_to(iface, NEIGHBOUR_1_ADDR));
             assert_eq!(tlv_types(&transmit.contents), vec![HelloSlice::TYPE_ID]);
 
             let hello = nth_hello(&transmit.contents, 0);
@@ -878,10 +883,7 @@ mod test {
             let t1 = t0 + UCAST_INTERVAL;
             let transmit = expect_transmit(r.poll_output(t1).expect("poll should succeed"));
 
-            assert_eq!(
-                transmit.destination,
-                TransmitDestination::Unicast(NEIGHBOUR_1_ADDR.into())
-            );
+            assert_eq!(transmit.destination, unicast_to(iface, NEIGHBOUR_1_ADDR));
             assert_eq!(tlv_types(&transmit.contents), vec![HelloSlice::TYPE_ID]);
 
             let hello = nth_hello(&transmit.contents, 0);
@@ -901,16 +903,10 @@ mod test {
             // Both neighbours are owed an eager unicast Hello, but a packet only carries one
             // destination, so the second one waits.
             let first = expect_transmit(r.poll_output(t0).expect("poll should succeed"));
-            assert_eq!(
-                first.destination,
-                TransmitDestination::Unicast(NEIGHBOUR_1_ADDR.into())
-            );
+            assert_eq!(first.destination, unicast_to(iface, NEIGHBOUR_1_ADDR));
 
             let second = expect_transmit(r.poll_output(t0).expect("poll should succeed"));
-            assert_eq!(
-                second.destination,
-                TransmitDestination::Unicast(NEIGHBOUR_2_ADDR.into())
-            );
+            assert_eq!(second.destination, unicast_to(iface, NEIGHBOUR_2_ADDR));
 
             expect_set_timer(r.poll_output(t0).expect("poll should succeed"));
         }
@@ -931,11 +927,8 @@ mod test {
 
             // It's still there, untouched, for an unrestricted poll.
             let transmit = expect_transmit(r.poll_output(t0).expect("poll should succeed"));
-            assert_eq!(transmit.iface, iface_a);
-            assert_eq!(
-                transmit.destination,
-                TransmitDestination::Unicast(NEIGHBOUR_1_ADDR.into())
-            );
+            assert_eq!(*transmit.destination.iface(), iface_a);
+            assert_eq!(transmit.destination, unicast_to(iface_a, NEIGHBOUR_1_ADDR));
         }
     }
 
@@ -972,7 +965,7 @@ mod test {
                 .expect("add_neighbour should succeed");
 
             let transmit = expect_transmit(r.poll_output(t0).expect("poll should succeed"));
-            assert_eq!(transmit.destination, TransmitDestination::Multicast);
+            assert_eq!(transmit.destination, TransmitDestination::Multicast(iface));
             assert_eq!(tlv_types(&transmit.contents), vec![IhuSlice::TYPE_ID]);
 
             let ihu = nth_ihu(&transmit.contents, 0);
@@ -1053,7 +1046,7 @@ mod test {
                 tlv_types(&transmit.contents),
                 vec![HelloSlice::TYPE_ID, IhuSlice::TYPE_ID]
             );
-            assert_eq!(transmit.destination, TransmitDestination::Multicast);
+            assert_eq!(transmit.destination, TransmitDestination::Multicast(iface));
         }
 
         /// AE=3 declares an 8-byte address, so the IHU has to carry exactly the 8-byte suffix.
@@ -1101,7 +1094,7 @@ mod test {
             }
 
             let transmit = expect_transmit(r.poll_output(t0).expect("poll should succeed"));
-            assert_eq!(transmit.destination, TransmitDestination::Multicast);
+            assert_eq!(transmit.destination, TransmitDestination::Multicast(iface));
             assert_eq!(
                 tlv_types(&transmit.contents),
                 vec![IhuSlice::TYPE_ID, IhuSlice::TYPE_ID]
@@ -1130,10 +1123,7 @@ mod test {
                 .expect("add_neighbour should succeed");
 
             let transmit = expect_transmit(r.poll_output(t0).expect("poll should succeed"));
-            assert_eq!(
-                transmit.destination,
-                TransmitDestination::Unicast(NEIGHBOUR_1_ADDR.into())
-            );
+            assert_eq!(transmit.destination, unicast_to(iface, NEIGHBOUR_1_ADDR));
             assert_eq!(
                 tlv_types(&transmit.contents),
                 vec![HelloSlice::TYPE_ID, IhuSlice::TYPE_ID]
@@ -1168,7 +1158,7 @@ mod test {
             );
 
             let transmit = expect_transmit(r.poll_output(t0).expect("poll should succeed"));
-            assert_eq!(transmit.iface, iface_a);
+            assert_eq!(*transmit.destination.iface(), iface_a);
         }
     }
 
@@ -1197,7 +1187,7 @@ mod test {
                 .expect("add_neighbour should succeed");
 
             let transmit = expect_transmit(r.poll_output(t0).expect("poll should succeed"));
-            assert_eq!(transmit.destination, TransmitDestination::Multicast);
+            assert_eq!(transmit.destination, TransmitDestination::Multicast(iface));
             // With the wildcard Route Request the new interface is born owing between them.
             assert_eq!(
                 tlv_types(&transmit.contents),
@@ -1266,7 +1256,7 @@ mod test {
             // Pass 1: the mcast hello claims multicast, which the interface's wildcard Route
             // Request and the IHU are happy to share and the ucast hello is not.
             let transmit = expect_transmit(r.poll_output(t0).expect("poll should succeed"));
-            assert_eq!(transmit.destination, TransmitDestination::Multicast);
+            assert_eq!(transmit.destination, TransmitDestination::Multicast(iface));
             assert_eq!(
                 tlv_types(&transmit.contents),
                 vec![
@@ -1281,10 +1271,7 @@ mod test {
             let transmit = expect_transmit(r.poll_output(t0).expect("poll should succeed"));
             assert_eq!(tlv_types(&transmit.contents), vec![HelloSlice::TYPE_ID]);
             assert!(nth_hello(&transmit.contents, 0).flags().is_unicast());
-            assert_eq!(
-                transmit.destination,
-                TransmitDestination::Unicast(NEIGHBOUR_1_ADDR.into())
-            );
+            assert_eq!(transmit.destination, unicast_to(iface, NEIGHBOUR_1_ADDR));
 
             // Pass 3: everything drained.
             expect_set_timer(r.poll_output(t0).expect("poll should succeed"));
@@ -1357,7 +1344,7 @@ mod test {
                 r.poll_output_with_buf(t0, &mut buf[..])
                     .expect("poll should succeed"),
             );
-            assert_eq!(transmit.destination, TransmitDestination::Multicast);
+            assert_eq!(transmit.destination, TransmitDestination::Multicast(iface));
             assert_eq!(
                 tlv_types(&transmit.contents),
                 vec![HelloSlice::TYPE_ID, RouteRequestSlice::TYPE_ID]
@@ -1379,7 +1366,7 @@ mod test {
             assert!(r.request_queue.queue(
                 &r.iface_table,
                 &r.neighbor_table,
-                RequestTarget::Multicast(iface_a),
+                TransmitDestination::Multicast(iface_a),
                 RequestKind::Route(None),
             ));
 

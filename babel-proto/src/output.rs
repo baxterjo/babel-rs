@@ -2,9 +2,10 @@ use core::fmt::Debug;
 use core::ops::Deref;
 
 use crate::data_structures::interface::InterfaceHandle;
-use crate::data_types::address::Address;
+use crate::data_structures::neighbour::NeighbourIndex;
 use crate::extension::address::AddressExt;
 use crate::utils::Duration;
+use crate::utils::destination::DestAddr;
 use crate::utils::managed_slice::ManagedSlice;
 
 #[derive(Debug)]
@@ -19,28 +20,44 @@ pub enum Output<'a, A: AddressExt> {
 #[derive(Debug)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub struct Transmit<'a, A: AddressExt> {
-    /// Interface to transmit on.
-    pub iface: InterfaceHandle,
-    /// Destination on the interface.
+    /// Where to send the datagram, including the interface to transmit on (see
+    /// [`TransmitDestination::iface`]).
     pub destination: TransmitDestination<A>,
     pub contents: DatagramSend<'a>,
 }
 
-/// Destination of the transmitted datagram.
-#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+/// Who a datagram is addressed to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub enum TransmitDestination<A: AddressExt> {
-    /// Send the datagram to a unicast address. On the well known Babel port for your routing
-    /// domain.
-    Unicast(Address<A>),
-    /// Send the datagram to this interface's well known multicast address.
+    /// One neighbour, in a unicast packet, on the well known Babel port for your routing domain.
+    Unicast(NeighbourIndex<A>),
+    /// Every neighbour on an interface, in a packet to its well known multicast address.
     ///
     /// If the interface this is to be sent on does not have multicast, the user **MUST** send this
     /// message to each neighbour on the interface via unicast. Since the
     /// [`BabelRouter`](crate::router::BabelRouter) internals do not have a method for neighbour
     /// discovery outside of multicast, it is assumed that the user knows the addresses of these
     /// neighbours through some out of band discovery method.
-    Multicast,
+    Multicast(InterfaceHandle),
+}
+
+impl<A: AddressExt> TransmitDestination<A> {
+    /// The interface the datagram goes out on.
+    pub fn iface(&self) -> &InterfaceHandle {
+        match self {
+            Self::Unicast(neighbour) => &neighbour.iface,
+            Self::Multicast(iface) => iface,
+        }
+    }
+
+    /// The packet destination a TLV for this target has to be written into.
+    pub(crate) fn dest_addr(&self) -> DestAddr<A> {
+        match self {
+            Self::Unicast(neighbour) => DestAddr::Unicast(neighbour.addr),
+            Self::Multicast(_) => DestAddr::Multicast,
+        }
+    }
 }
 
 // Attribution: str0m version 0.23.0 with modification to use managed slice instead of Vec

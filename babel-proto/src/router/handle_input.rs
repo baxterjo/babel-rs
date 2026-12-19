@@ -4686,20 +4686,20 @@ mod test {
         }
 
         impl SentUpdate {
-            /// An answer that advertises `prefix/plen` at `metric`.
-            fn advertising(plen: u8, prefix: &[u8], metric: u16) -> Self {
+            /// An answer multicast on `iface` that advertises `prefix/plen` at `metric`.
+            fn advertising(iface: InterfaceHandle, plen: u8, prefix: &[u8], metric: u16) -> Self {
                 Self {
-                    to: TransmitDestination::Multicast,
+                    to: TransmitDestination::Multicast(iface),
                     plen,
                     prefix: prefix.to_vec(),
                     metric: Metric::from_raw(metric),
                 }
             }
 
-            /// An answer that retracts `prefix/plen`.
-            fn retracting(plen: u8, prefix: &[u8]) -> Self {
+            /// An answer multicast on `iface` that retracts `prefix/plen`.
+            fn retracting(iface: InterfaceHandle, plen: u8, prefix: &[u8]) -> Self {
                 Self {
-                    to: TransmitDestination::Multicast,
+                    to: TransmitDestination::Multicast(iface),
                     plen,
                     prefix: prefix.to_vec(),
                     metric: Metric::INFINITY,
@@ -4802,7 +4802,12 @@ mod test {
 
             assert_eq!(
                 sent_updates(&mut r, t0, iface),
-                alloc::vec![SentUpdate::advertising(PLEN, &PREFIX_A_WIRE, COMPUTED)],
+                alloc::vec![SentUpdate::advertising(
+                    iface,
+                    PLEN,
+                    &PREFIX_A_WIRE,
+                    COMPUTED
+                )],
             );
         }
 
@@ -4868,7 +4873,7 @@ mod test {
             );
             assert_eq!(
                 sent_updates(&mut r, t0, iface),
-                alloc::vec![SentUpdate::retracting(PLEN, &PREFIX_B_WIRE)],
+                alloc::vec![SentUpdate::retracting(iface, PLEN, &PREFIX_B_WIRE)],
                 "and it goes out as an infinite metric for the prefix that was asked about"
             );
         }
@@ -4917,7 +4922,7 @@ mod test {
             );
             assert_eq!(
                 sent_updates(&mut r, t0, iface),
-                alloc::vec![SentUpdate::retracting(PLEN, &PREFIX_A_WIRE)],
+                alloc::vec![SentUpdate::retracting(iface, PLEN, &PREFIX_A_WIRE)],
             );
         }
 
@@ -4952,6 +4957,7 @@ mod test {
             assert_eq!(
                 sent_updates(&mut r, t0, iface),
                 alloc::vec![SentUpdate::retracting(
+                    iface,
                     SUPERNET_PLEN,
                     &PREFIX_A_SUPERNET_WIRE
                 )],
@@ -5087,8 +5093,8 @@ mod test {
             assert_eq!(
                 sent_updates(&mut r, t0, iface),
                 alloc::vec![
-                    SentUpdate::advertising(PLEN, &PREFIX_A_WIRE, COMPUTED),
-                    SentUpdate::advertising(PLEN, &PREFIX_B_WIRE, COMPUTED),
+                    SentUpdate::advertising(iface, PLEN, &PREFIX_A_WIRE, COMPUTED),
+                    SentUpdate::advertising(iface, PLEN, &PREFIX_B_WIRE, COMPUTED),
                 ],
             );
         }
@@ -5184,8 +5190,8 @@ mod test {
             assert_eq!(
                 sent,
                 alloc::vec![
-                    SentUpdate::advertising(PLEN, &PREFIX_A_WIRE, COMPUTED),
-                    SentUpdate::advertising(PLEN, &PREFIX_B_WIRE, 0),
+                    SentUpdate::advertising(iface, PLEN, &PREFIX_A_WIRE, COMPUTED),
+                    SentUpdate::advertising(iface, PLEN, &PREFIX_B_WIRE, 0),
                 ],
                 "the learned route at its computed metric, and the originated route at its \
                  configured metric"
@@ -5265,7 +5271,12 @@ mod test {
                 assert!(is_selected(&mut r, iface, NEIGHBOUR_1_ADDR, PREFIX_A, PLEN));
                 assert_eq!(
                     sent_updates(&mut r, t0, iface),
-                    alloc::vec![SentUpdate::advertising(PLEN, &PREFIX_A_WIRE, COMPUTED)]
+                    alloc::vec![SentUpdate::advertising(
+                        iface,
+                        PLEN,
+                        &PREFIX_A_WIRE,
+                        COMPUTED
+                    )]
                 );
             }
 
@@ -5286,7 +5297,7 @@ mod test {
                 assert!(originated_is_selected(&r, iface));
                 assert_eq!(
                     sent_updates(&mut r, t0, iface),
-                    alloc::vec![SentUpdate::advertising(PLEN, &PREFIX_A_WIRE, 0)]
+                    alloc::vec![SentUpdate::advertising(iface, PLEN, &PREFIX_A_WIRE, 0)]
                 );
             }
 
@@ -5305,7 +5316,7 @@ mod test {
                 assert!(originated_is_selected(&r, iface));
                 assert_eq!(
                     sent_updates(&mut r, t0, iface),
-                    alloc::vec![SentUpdate::advertising(PLEN, &PREFIX_A_WIRE, 50)]
+                    alloc::vec![SentUpdate::advertising(iface, PLEN, &PREFIX_A_WIRE, 50)]
                 );
             }
 
@@ -5324,7 +5335,7 @@ mod test {
                 assert_eq!(r.originated_routes.inner.iter().count(), 0);
                 assert_eq!(
                     sent_updates(&mut r, t0, iface),
-                    alloc::vec![SentUpdate::retracting(PLEN, &PREFIX_A_WIRE)]
+                    alloc::vec![SentUpdate::retracting(iface, PLEN, &PREFIX_A_WIRE)]
                 );
             }
 
@@ -5396,7 +5407,7 @@ mod test {
                 assert_eq!(r.route_table.inner.iter().count(), 0, "nothing replaced it");
                 assert_eq!(
                     sent_updates(&mut r, t0, iface),
-                    alloc::vec![SentUpdate::retracting(PLEN, &PREFIX_A_WIRE)]
+                    alloc::vec![SentUpdate::retracting(iface, PLEN, &PREFIX_A_WIRE)]
                 );
             }
         }
@@ -5553,7 +5564,12 @@ mod test {
             );
             assert_eq!(
                 sent_updates(&mut r, t0, iface),
-                alloc::vec![SentUpdate::advertising(PLEN, &PREFIX_A_WIRE, COMPUTED)],
+                alloc::vec![SentUpdate::advertising(
+                    iface,
+                    PLEN,
+                    &PREFIX_A_WIRE,
+                    COMPUTED
+                )],
                 "the first request is answered straight away"
             );
 
@@ -5595,7 +5611,12 @@ mod test {
             request(&mut r, t0, iface, NEIGHBOUR_2_ADDR, AE_WILDCARD, 0, &[]);
             assert_eq!(
                 sent_updates(&mut r, t0, iface),
-                alloc::vec![SentUpdate::advertising(PLEN, &PREFIX_A_WIRE, COMPUTED)],
+                alloc::vec![SentUpdate::advertising(
+                    iface,
+                    PLEN,
+                    &PREFIX_A_WIRE,
+                    COMPUTED
+                )],
             );
 
             request(&mut r, t0, iface, NEIGHBOUR_2_ADDR, AE_WILDCARD, 0, &[]);
@@ -6714,10 +6735,10 @@ mod test {
         }
 
         impl SentRequest {
-            /// The request for `PREFIX_A/64` from `ORIGIN_1`, unicast to neighbour 1.
-            fn to_next_hop(seqno: u16, hop_count: u8) -> Self {
+            /// The request for `PREFIX_A/64` from `ORIGIN_1`, unicast to neighbour 1 on `iface`.
+            fn to_next_hop(iface: InterfaceHandle, seqno: u16, hop_count: u8) -> Self {
                 Self {
-                    to: TransmitDestination::Unicast(NEIGHBOUR_1_ADDR.into()),
+                    to: TransmitDestination::Unicast(nbr_idx(iface, NEIGHBOUR_1_ADDR)),
                     plen: PLEN,
                     prefix: PREFIX_A_WIRE.to_vec(),
                     seqno: SeqNo(seqno),
@@ -6787,7 +6808,7 @@ mod test {
 
             assert_eq!(
                 sent_requests(&mut r, t0, iface),
-                alloc::vec![SentRequest::to_next_hop(NEWER_SEQNO, HOPS - 1)],
+                alloc::vec![SentRequest::to_next_hop(iface, NEWER_SEQNO, HOPS - 1)],
             );
             assert_eq!(
                 sent_requests(&mut r, t0, iface),
@@ -6816,7 +6837,7 @@ mod test {
             );
             assert_eq!(
                 sent_requests(&mut r, t0, iface),
-                alloc::vec![SentRequest::to_next_hop(NEWER_SEQNO, HOPS - 1)],
+                alloc::vec![SentRequest::to_next_hop(iface, NEWER_SEQNO, HOPS - 1)],
             );
 
             for secs in [2, 6, 14, 30] {
@@ -6853,7 +6874,7 @@ mod test {
             );
             assert_eq!(
                 sent_requests(&mut r, t0, iface),
-                alloc::vec![SentRequest::to_next_hop(NEWER_SEQNO, HOPS - 1)],
+                alloc::vec![SentRequest::to_next_hop(iface, NEWER_SEQNO, HOPS - 1)],
             );
 
             request(
@@ -6893,7 +6914,7 @@ mod test {
             );
             assert_eq!(
                 sent_requests(&mut r, t0, iface),
-                alloc::vec![SentRequest::to_next_hop(NEWER_SEQNO, HOPS - 1)],
+                alloc::vec![SentRequest::to_next_hop(iface, NEWER_SEQNO, HOPS - 1)],
             );
 
             let soon = t0 + Duration::from_millis(500);
@@ -6924,7 +6945,7 @@ mod test {
             );
             assert_eq!(
                 sent_requests(&mut r, resend, iface),
-                alloc::vec![SentRequest::to_next_hop(NEWER_SEQNO, HOPS - 1)],
+                alloc::vec![SentRequest::to_next_hop(iface, NEWER_SEQNO, HOPS - 1)],
                 "the requester's resend is forwarded again"
             );
         }
@@ -6952,7 +6973,7 @@ mod test {
             );
             assert_eq!(
                 sent_requests(&mut r, t0, iface),
-                alloc::vec![SentRequest::to_next_hop(NEWER_SEQNO, HOPS - 1)],
+                alloc::vec![SentRequest::to_next_hop(iface, NEWER_SEQNO, HOPS - 1)],
             );
 
             request(
@@ -6966,7 +6987,7 @@ mod test {
             );
             assert_eq!(
                 sent_requests(&mut r, t0, iface),
-                alloc::vec![SentRequest::to_next_hop(NEWER_SEQNO, HOPS - 1)],
+                alloc::vec![SentRequest::to_next_hop(iface, NEWER_SEQNO, HOPS - 1)],
             );
         }
 
@@ -7352,9 +7373,7 @@ mod test {
     /// ([Section 3.8.2](https://datatracker.ietf.org/doc/html/rfc8966#name-sending-requests)).
     mod sending_route_requests {
         use super::*;
-        use crate::data_structures::requests::{
-            OutgoingRequest, RequestKind, RequestQueue, RequestTarget,
-        };
+        use crate::data_structures::requests::{OutgoingRequest, RequestKind, RequestQueue};
         use crate::data_structures::route::route_table::{
             ROUTE_REQUEST_METRIC_INCREASE, ROUTE_REQUEST_SAME_SOURCE_METRIC_INCREASE,
         };
@@ -7441,16 +7460,16 @@ mod test {
 
         fn queued_keys(
             r: &BabelRouter<'static>,
-        ) -> Vec<(RequestTarget<NoExtension>, RequestKind<NoExtension>)> {
+        ) -> Vec<(TransmitDestination<NoExtension>, RequestKind<NoExtension>)> {
             queued(r).iter().map(|req| req.key()).collect()
         }
 
         fn refresh_of(
             iface: InterfaceHandle,
             from: Ipv6Addr,
-        ) -> (RequestTarget<NoExtension>, RequestKind<NoExtension>) {
+        ) -> (TransmitDestination<NoExtension>, RequestKind<NoExtension>) {
             (
-                RequestTarget::Unicast(nbr_idx(iface, from)),
+                TransmitDestination::Unicast(nbr_idx(iface, from)),
                 RequestKind::Route(Some(dest(PREFIX_A, PLEN))),
             )
         }
@@ -7496,7 +7515,7 @@ mod test {
             assert_eq!(
                 sent_route_requests(&mut r, at),
                 alloc::vec![(
-                    TransmitDestination::Unicast(NEIGHBOUR_1_ADDR.into()),
+                    TransmitDestination::Unicast(nbr_idx(iface, NEIGHBOUR_1_ADDR)),
                     2,
                     PLEN,
                     PREFIX_A_WIRE.to_vec(),
@@ -7648,11 +7667,11 @@ mod test {
         fn on_both_interfaces(
             iface_1: InterfaceHandle,
             iface_2: InterfaceHandle,
-        ) -> [(RequestTarget<NoExtension>, RequestKind<NoExtension>); 2] {
+        ) -> [(TransmitDestination<NoExtension>, RequestKind<NoExtension>); 2] {
             let kind = RequestKind::Route(Some(dest(PREFIX_A, PLEN)));
             [
-                (RequestTarget::Multicast(iface_1), kind),
-                (RequestTarget::Multicast(iface_2), kind),
+                (TransmitDestination::Multicast(iface_1), kind),
+                (TransmitDestination::Multicast(iface_2), kind),
             ]
         }
 
@@ -7808,7 +7827,7 @@ mod test {
                 alloc::boxed::Box::leak(alloc::boxed::Box::new([None]));
             r.request_queue = RequestQueue::new_with_storage(storage);
             let other = (
-                RequestTarget::Unicast(nbr_idx(iface, NEIGHBOUR_2_ADDR)),
+                TransmitDestination::Unicast(nbr_idx(iface, NEIGHBOUR_2_ADDR)),
                 RequestKind::Route(None),
             );
             assert!(
@@ -7833,7 +7852,7 @@ mod test {
             let sent = sent_route_requests(&mut r, at);
             assert!(
                 sent.contains(&(
-                    TransmitDestination::Unicast(NEIGHBOUR_1_ADDR.into()),
+                    TransmitDestination::Unicast(nbr_idx(iface, NEIGHBOUR_1_ADDR)),
                     2,
                     PLEN,
                     PREFIX_A_WIRE.to_vec(),
