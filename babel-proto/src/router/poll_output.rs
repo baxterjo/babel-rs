@@ -201,13 +201,6 @@ where
                 writer
             ));
 
-            b_trace!("Polling for seqno requests");
-            writer = ok_or_try_send!(self.pending_seqno.poll_for_requests(
-                interface,
-                &mut active_dest,
-                writer
-            ));
-
             b_trace!("Polling for MCAST Hellos");
             writer = ok_or_try_send!(interface.poll_for_mcast_hello(
                 now,

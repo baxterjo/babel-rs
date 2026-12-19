@@ -1,4 +1,4 @@
-use crate::data_structures::interface::{Interface, InterfaceHandle, InterfaceTable};
+use crate::data_structures::interface::{InterfaceHandle, InterfaceTable};
 use crate::data_structures::neighbour::NeighbourTable;
 use crate::data_structures::pending_seqno::pending_seqno_entry::{SeqnoRequest, SeqnoRequestIndex};
 use crate::data_structures::requests::{RequestKind, RequestQueue};
@@ -7,9 +7,6 @@ use crate::data_types::destination::RouteDestination;
 use crate::data_types::seqno::SeqNo;
 use crate::extension::address::AddressExt;
 use crate::output::TransmitDestination;
-use crate::packet::writer::ready::Ready;
-use crate::packet::writer::{PacketWriterError, PacketWriterStep};
-use crate::utils::destination::DestAddr;
 use crate::utils::storage::{InsertError, Table};
 use crate::utils::{Duration, Instant, InternallyKeyed, ManagedSlice};
 
@@ -123,11 +120,10 @@ where
     /// Drops every request that has outlived its expiry, queues every resend that is due, and
     /// returns how long until the next expiry or resend.
     ///
-    /// Resends go through `request_queue` rather than being written from here: as babeld's
-    /// `do_resend` does, a resend is multicast on the interface the request was recorded on (one
-    /// unicast copy per neighbour if it prefers unicast), or on every interface, and the request
-    /// queue already fans a request out that way. This table only writes forwarded requests (see
-    /// [`Self::poll_for_requests`]), so no request is sent from both places.
+    /// This table writes nothing itself: resends go through `request_queue`, as every other seqno
+    /// request does. As babeld's `do_resend` does, a resend is multicast on the interface the
+    /// request was recorded on (one unicast copy per neighbour if it prefers unicast), or on every
+    /// interface, and the request queue already fans a request out that way.
     pub(crate) fn poll_tick(
         &mut self,
         now: Instant,
@@ -172,63 +168,5 @@ where
             true
         });
         next_poll
-    }
-
-    /// Writes every request still to be forwarded to a neighbour on `interface`.
-    ///
-    /// 3.8.1.2: "the node decrements the hop count and sends the request in a unicast packet
-    /// destined to the selected neighbour", so only one next hop's requests fit in a packet; the
-    /// rest wait for the next poll, which the packet already claiming the destination guarantees.
-    pub(crate) fn poll_for_requests<'output>(
-        &mut self,
-        interface: &Interface<A>,
-        active_dest: &mut DestAddr<A>,
-        mut writer: PacketWriterStep<'output, Ready>,
-    ) -> Result<
-        PacketWriterStep<'output, Ready>,
-        (PacketWriterError, PacketWriterStep<'output, Ready>),
-    > {
-        for request in self.inner.iter_mut() {
-            let Some(send_to) = *request.send_to() else {
-                continue;
-            };
-            if send_to.iface != interface.key() {
-                continue;
-            }
-
-            if let Err(err) = active_dest.claim(DestAddr::Unicast(send_to.addr)) {
-                b_trace!("Err: {}", err);
-                continue;
-            }
-
-            let (ae, prefix) = request.prefix().request_prefix(*request.prefix_len());
-
-            b_debug!(
-                "[SEND] SeqnoRequest - iface: {:?}, dest: {:?} - prefix: {:?}, plen: {}, seqno: \
-                 {:?}, hop_count: {}, router_id: {:?}",
-                interface.key(),
-                active_dest,
-                request.prefix(),
-                request.prefix_len(),
-                request.seqno(),
-                request.hop_count(),
-                request.router_id()
-            );
-
-            writer = writer
-                .write_seqno_request(
-                    ae.into(),
-                    *request.prefix_len(),
-                    *request.seqno(),
-                    *request.hop_count(),
-                    *request.router_id(),
-                    prefix,
-                )?
-                .finish_tlv()?;
-
-            request.mark_sent();
-        }
-
-        Ok(writer)
     }
 }

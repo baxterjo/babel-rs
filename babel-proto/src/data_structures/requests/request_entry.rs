@@ -13,12 +13,12 @@ pub(crate) enum RequestKind<A: AddressExt> {
     ///
     /// `None` is a wildcard request (AE 0, Plen 0), which asks for a full routing table dump.
     Route(Option<RouteDestination<A>>),
-    /// A Seqno Request this router originates
-    /// ([4.6.11](https://datatracker.ietf.org/doc/html/rfc8966#name-seqno-request)).
+    /// A Seqno Request ([4.6.11](https://datatracker.ietf.org/doc/html/rfc8966#name-seqno-request)),
+    /// forwarded or originated.
     ///
-    /// Forwarded seqno requests do not come through here: the pending seqno table writes those
-    /// itself. Originated ones are recorded there for resending, but every copy, the first and
-    /// each resend, is sent from here.
+    /// This is the only place seqno requests are written from. The pending seqno table keeps what
+    /// has to outlive the send (who is owed the reply, when to resend, what a later request or
+    /// update is checked against) and queues each resend here.
     Seqno {
         destination: RouteDestination<A>,
         router_id: RouterId,

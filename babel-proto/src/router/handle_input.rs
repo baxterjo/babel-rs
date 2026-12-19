@@ -14,6 +14,7 @@ use crate::error::BabelError;
 use crate::extension::address::AddressExt;
 use crate::extension::parser_state::ParserStateExt;
 use crate::input::{Receive, ReceiveDestination};
+use crate::output::TransmitDestination;
 use crate::packet::packet_slice::PacketSlice;
 use crate::packet::parser::Parser;
 use crate::packet::tlv::reader::TlvReader;
@@ -950,19 +951,36 @@ where
             return Ok(());
         };
 
+        // Recorded first: without an entry the reply could not be relayed to the requester, so a
+        // request the pending table has no room for is not forwarded at all.
         let request = SeqnoRequest::forwarded(
             now,
             destination,
             requested_router_id,
             requested_seqno,
             requester,
-            next_hop,
-            // 3.8.1.2: the request is forwarded "with the hop count decreased by one".
-            seqno_req.hop_count() - 1,
         );
-
         if let Err(err) = self.pending_seqno.record(now, request) {
             b_debug!("Seqno request not forwarded: {:?}", err);
+            return Ok(());
+        }
+
+        // 3.8.1.2: "the node decrements the hop count and sends the request in a unicast packet
+        // destined to the selected neighbour". A forward the request queue has no room for is
+        // dropped: forwarded requests are never resent here, and the requester's own resends
+        // carry the request instead. Its entry stays, and still relays a reply if one arrives.
+        if !self.request_queue.queue(
+            &self.iface_table,
+            &self.neighbor_table,
+            TransmitDestination::Unicast(next_hop),
+            RequestKind::Seqno {
+                destination,
+                router_id: requested_router_id,
+                seqno: requested_seqno,
+                hop_count: seqno_req.hop_count() - 1,
+            },
+        ) {
+            b_debug!("Seqno request not forwarded - request queue full");
         }
 
         Ok(())
@@ -1004,6 +1022,8 @@ where
         }
         self.pending_seqno
             .satisfy(&route.destination, router_id, seqno, None);
+        self.request_queue
+            .drop_answered_seqno_requests(&route.destination, router_id, seqno);
     }
 }
 
@@ -5869,7 +5889,8 @@ mod test {
             }
         }
 
-        /// A pending seqno table entry, reduced to what the poll will forward it from.
+        /// A pending seqno table entry, together with the forward queued for it in the request
+        /// queue, if one is still waiting to go out.
         #[derive(Debug, PartialEq, Eq)]
         struct Pending {
             prefix: Address<NoExtension>,
@@ -5880,8 +5901,8 @@ mod test {
             reply_on: Option<InterfaceHandle>,
             /// The neighbour it is still to be forwarded to, `None` once it has been.
             send_to: Option<NeighbourIndex<NoExtension>>,
-            /// The Hop Count the request goes out with.
-            hop_count: u8,
+            /// The Hop Count the queued forward goes out with, `None` once it has been sent.
+            hop_count: Option<u8>,
         }
 
         impl Pending {
@@ -5902,7 +5923,7 @@ mod test {
                     seqno: SeqNo(seqno),
                     reply_on: Some(iface),
                     send_to: Some(nbr_idx(iface, NEIGHBOUR_1_ADDR)),
-                    hop_count: hops_received - 1,
+                    hop_count: Some(hops_received - 1),
                 }
             }
         }
@@ -5923,14 +5944,35 @@ mod test {
             r.pending_seqno
                 .inner
                 .iter()
-                .map(|req| Pending {
-                    prefix: *req.prefix(),
-                    plen: *req.prefix_len(),
-                    router_id: *req.router_id(),
-                    seqno: *req.seqno(),
-                    reply_on: *req.reply_on(),
-                    send_to: *req.send_to(),
-                    hop_count: *req.hop_count(),
+                .map(|req| {
+                    // The unicast seqno request queued for this entry: the forward.
+                    let forward = r.request_queue.inner.iter().find_map(|queued| {
+                        match (queued.target, queued.kind) {
+                            (
+                                TransmitDestination::Unicast(next_hop),
+                                RequestKind::Seqno {
+                                    destination,
+                                    router_id,
+                                    hop_count,
+                                    ..
+                                },
+                            ) if destination == *req.destination()
+                                && router_id == *req.router_id() =>
+                            {
+                                Some((next_hop, hop_count))
+                            }
+                            _ => None,
+                        }
+                    });
+                    Pending {
+                        prefix: *req.prefix(),
+                        plen: *req.prefix_len(),
+                        router_id: *req.router_id(),
+                        seqno: *req.seqno(),
+                        reply_on: *req.reply_on(),
+                        send_to: forward.map(|(next_hop, _)| next_hop),
+                        hop_count: forward.map(|(_, hop_count)| hop_count),
+                    }
                 })
                 .collect()
         }
@@ -6917,6 +6959,51 @@ mod test {
             );
         }
 
+        /// Forwards go out through the request queue. One it has no room for is dropped, and
+        /// never sent later: forwarded requests are not resent here, the requester resends its
+        /// own. The entry stays, so a reply that arrives anyway is still relayed.
+        #[test]
+        fn a_forward_the_request_queue_has_no_room_for_is_dropped() {
+            let mut r = router("node_1");
+            let t0 = Instant::from_secs(0);
+            let iface = one_route(&mut r, t0, ORIGIN_1);
+            r.request_queue = crate::data_structures::requests::RequestQueue::new_with_storage(
+                Vec::<Option<crate::data_structures::requests::OutgoingRequest<NoExtension>>>::new(
+                )
+                .leak(),
+            );
+
+            request(
+                &mut r,
+                t0,
+                iface,
+                NEIGHBOUR_2_ADDR,
+                NEWER_SEQNO,
+                HOPS,
+                ORIGIN_1,
+            );
+
+            assert_eq!(sent_requests(&mut r, t0, iface), alloc::vec![]);
+            assert_eq!(
+                pending_requests(&r),
+                alloc::vec![Pending {
+                    send_to: None,
+                    hop_count: None,
+                    ..Pending::for_requester(iface, ORIGIN_1, NEWER_SEQNO, HOPS)
+                }],
+            );
+
+            send_updates(
+                &mut r,
+                t0,
+                iface,
+                NEIGHBOUR_1_ADDR,
+                ORIGIN_1,
+                &[UpdateTlv::v6(PLEN, &PREFIX_A_WIRE, 100).seqno(NEWER_SEQNO)],
+            );
+            assert_eq!(answers(&mut r), reply_on(iface), "the reply is relayed");
+        }
+
         /// As in babeld, a forwarded request is never resent — resending is the requester's job —
         /// and it is only remembered for [`REQUEST_TIMEOUT`], to relay the reply and to recognise
         /// redundant requests.
@@ -7296,8 +7383,6 @@ mod test {
                         RouterId::from(&ORIGIN_1),
                         SeqNo(ROUTE_SEQNO),
                         nbr_idx(iface, NEIGHBOUR_2_ADDR),
-                        nbr_idx(iface, NEIGHBOUR_1_ADDR),
-                        HOPS - 1,
                     ),
                 )
                 .expect("the pending table has room");
@@ -9164,7 +9249,7 @@ mod test {
             assert_eq!(sent_seqno(&mut r, t1), [], "not forwarded");
             let pending: Vec<_> = r.pending_seqno.inner.iter().collect();
             assert_eq!(pending.len(), 1);
-            assert_eq!(*pending[0].send_to(), None, "nothing queued to forward");
+            assert_eq!(*pending[0].reply_on(), None, "still the originated entry");
         }
 
         // Running out of room.

@@ -1,7 +1,10 @@
 use crate::data_structures::interface::{Interface, InterfaceTable};
 use crate::data_structures::neighbour::NeighbourTable;
 use crate::data_structures::requests::{OutgoingRequest, RequestKind};
+use crate::data_types::RouterId;
 use crate::data_types::address_encoding::AddressEncoding;
+use crate::data_types::destination::RouteDestination;
+use crate::data_types::seqno::SeqNo;
 use crate::extension::address::AddressExt;
 use crate::output::TransmitDestination;
 use crate::packet::writer::ready::Ready;
@@ -98,6 +101,41 @@ impl<'storage, A: AddressExt> RequestQueue<'storage, A> {
             });
         }
         owed
+    }
+
+    /// Drops every seqno request for `destination` still waiting to go out that a route from
+    /// `router_id` at `seqno` answers.
+    ///
+    /// Called wherever the pending seqno table is satisfied, so a request answered before it was
+    /// written, forwarded or originated, is never sent. Answered means what it does there (see
+    /// [`SeqnoRequest::is_satisfied_by`]): a different router-id, or a seqno no smaller than asked
+    /// for. Which interface the answer went out on does not matter: this router now holds a route
+    /// that answers the request, so there is nothing left to ask anyone for.
+    ///
+    /// [`SeqnoRequest::is_satisfied_by`]:
+    ///     crate::data_structures::pending_seqno::pending_seqno_entry::SeqnoRequest::is_satisfied_by
+    pub(crate) fn drop_answered_seqno_requests(
+        &mut self,
+        destination: &RouteDestination<A>,
+        router_id: RouterId,
+        seqno: SeqNo,
+    ) {
+        self.inner.retain(|request| {
+            let RequestKind::Seqno {
+                destination: requested,
+                router_id: requested_id,
+                seqno: requested_seqno,
+                ..
+            } = request.kind
+            else {
+                return true;
+            };
+            // Two seqnos 2^15 apart do not compare, and neither is then smaller than the other.
+            let answered = requested == *destination
+                && (requested_id != router_id
+                    || seqno.partial_cmp(&requested_seqno) != Some(core::cmp::Ordering::Less));
+            !answered
+        });
     }
 
     /// Whether any request is waiting to be written.
@@ -605,6 +643,63 @@ mod test {
             ),
             "an unknown interface drops the request"
         );
+    }
+
+    /// A seqno request answered before it was written is never sent: a different router-id or a
+    /// seqno no smaller than asked for answers it, an older seqno from the same router-id does
+    /// not, and requests for other destinations and route requests are left alone.
+    #[test]
+    fn an_answered_seqno_request_is_dropped_before_it_is_sent() {
+        let (interfaces, neighbours) = tables(false);
+        let destination = dest(Ipv6Addr::new(0xfd0a, 0, 0, 0, 0, 0, 0, 0), 64);
+        let other = dest(Ipv6Addr::new(0xfd0b, 0, 0, 0, 0, 0, 0, 0), 64);
+        let origin = RouterId::try_from("origin").expect("router id");
+        let seqno_request = |destination| RequestKind::Seqno {
+            destination,
+            router_id: origin,
+            seqno: SeqNo(20),
+            hop_count: 2,
+        };
+        let queued = |queue: &Queue| queue.inner.iter().map(|r| r.kind).collect::<Vec<_>>();
+
+        let mut queue = Queue::new_with_storage(Vec::new());
+        for kind in [
+            seqno_request(destination),
+            seqno_request(other),
+            RequestKind::Route(Some(destination)),
+        ] {
+            queue_ok(
+                &mut queue,
+                &interfaces,
+                &neighbours,
+                TransmitDestination::Unicast(nbr(IFACE_1, NEIGHBOUR_1)),
+                kind,
+            );
+        }
+
+        queue.drop_answered_seqno_requests(&destination, origin, SeqNo(19));
+        assert_eq!(queued(&queue).len(), 3, "an older seqno answers nothing");
+
+        queue.drop_answered_seqno_requests(&destination, origin, SeqNo(20));
+        assert_eq!(
+            queued(&queue),
+            [RequestKind::Route(Some(destination)), seqno_request(other)]
+        );
+
+        let mut queue = Queue::new_with_storage(Vec::new());
+        queue_ok(
+            &mut queue,
+            &interfaces,
+            &neighbours,
+            TransmitDestination::Multicast(handle(IFACE_1)),
+            seqno_request(destination),
+        );
+        queue.drop_answered_seqno_requests(
+            &destination,
+            RouterId::try_from("another").expect("router id"),
+            SeqNo(1),
+        );
+        assert!(!queue.has_pending(), "another router-id answers it");
     }
 
     #[test]

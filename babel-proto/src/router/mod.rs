@@ -427,6 +427,11 @@ where
                 {
                     self.pending_seqno
                         .satisfy(&dest, route.source().router_id, route.seqno, None);
+                    self.request_queue.drop_answered_seqno_requests(
+                        &dest,
+                        route.source().router_id,
+                        route.seqno,
+                    );
                 }
             }
         }

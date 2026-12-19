@@ -93,15 +93,19 @@ impl<A: AddressExt> SeqnoRequestIndex<A> {
 /// (prefix, plen, router-id) (see [`SeqnoRequestIndex`]), and every entry in this table contains
 /// the following data:
 ///
+/// An entry is bookkeeping only: it never writes a TLV. Every seqno request this router sends,
+/// forwarded or originated, first send or resend, goes out through the
+/// [`RequestQueue`](crate::data_structures::requests::RequestQueue). The entry is what the router
+/// checks later requests against (redundancy), matches replies against (satisfaction), and
+/// schedules resends from.
+///
 /// Entries are kept the way babeld keeps them (its `struct resend`), and are dropped
 /// [`REQUEST_TIMEOUT`] after they were last recorded:
 ///
 /// * A forwarded request is sent once and never resent — the requester resends its own — so it has
-///   no resend state, and only remembers when it was last recorded.
-/// * An originated request (3.8.2.1) carries 3.2.7's retry counter in its [`Resend`] state. Its
-///   sends, the first and every resend, go through the
-///   [`RequestQueue`](crate::data_structures::requests::RequestQueue): the entry only decides when
-///   a resend is due.
+///   no resend state, and only remembers who is owed the reply and when it was last recorded.
+/// * An originated request (3.8.2.1) carries 3.2.7's retry counter in its [`Resend`] state, and the
+///   entry decides when a resend is due.
 ///
 /// The seqno requests sent for unfeasible updates (3.8.2.2) are not recorded at all, as in babeld:
 /// the next unfeasible update from the same neighbour asks again, so there is nothing to resend.
@@ -134,13 +138,6 @@ pub struct SeqnoRequest<A: AddressExt> {
     /// The redundancy check only holds for a short window after this; see
     /// [`Self::makes_redundant`].
     recorded_at: Instant,
-    /// The neighbour the request is still to be forwarded to, `None` once it has been sent.
-    send_to: Option<NeighbourIndex<A>>,
-    /// The Hop Count the forwarded request goes out with.
-    ///
-    /// 3.8.1.2: a forwarded request is sent "with the hop count decreased by one", so this is
-    /// already one less than the Hop Count it arrived with.
-    hop_count: u8,
     /// How an originated request is resent, `None` for a forwarded one.
     resend: Option<Resend>,
 }
@@ -164,8 +161,6 @@ impl<A: AddressExt> SeqnoRequest<A> {
             reply_on: None,
             expiry: Timer::from_duration(now, REQUEST_TIMEOUT),
             recorded_at: now,
-            send_to: None,
-            hop_count,
             resend: Some(Resend {
                 remaining: RESEND_MAX,
                 delay,
@@ -176,15 +171,13 @@ impl<A: AddressExt> SeqnoRequest<A> {
         }
     }
 
-    /// A request that arrived from `requester` and is forwarded to `next_hop` on the next poll.
+    /// A request that arrived from `requester` and is being forwarded on its behalf.
     pub(crate) fn forwarded(
         now: Instant,
         destination: RouteDestination<A>,
         router_id: RouterId,
         seqno: SeqNo,
         requester: NeighbourIndex<A>,
-        next_hop: NeighbourIndex<A>,
-        hop_count: u8,
     ) -> Self {
         Self {
             destination,
@@ -193,8 +186,6 @@ impl<A: AddressExt> SeqnoRequest<A> {
             reply_on: Some(requester.iface),
             expiry: Timer::from_duration(now, REQUEST_TIMEOUT),
             recorded_at: now,
-            send_to: Some(next_hop),
-            hop_count,
             resend: None,
         }
     }
@@ -224,15 +215,6 @@ impl<A: AddressExt> SeqnoRequest<A> {
         &self.reply_on
     }
 
-    /// The neighbour the request is still to be forwarded to, `None` once it has been sent.
-    pub(crate) fn send_to(&self) -> &Option<NeighbourIndex<A>> {
-        &self.send_to
-    }
-
-    pub(crate) fn hop_count(&self) -> &u8 {
-        &self.hop_count
-    }
-
     pub(crate) fn expiry(&self) -> &Timer {
         &self.expiry
     }
@@ -244,9 +226,7 @@ impl<A: AddressExt> SeqnoRequest<A> {
     /// Records the request again, as babeld's `record_resend` does for one it already holds.
     ///
     /// The expiry restarts, and the seqno is the newer of the two. A request that arrived on
-    /// another interface widens the reply to every interface. A forwarded request is forwarded
-    /// afresh, so its next hop and Hop Count replace the old ones; an originated one leaves a
-    /// forward still waiting to go out alone.
+    /// another interface widens the reply to every interface.
     ///
     /// Resend state follows `record_resend`: every record restores the full [`RESEND_MAX`]
     /// resends and restarts the wait for the next one. When both requests resend, the shorter
@@ -265,10 +245,6 @@ impl<A: AddressExt> SeqnoRequest<A> {
         }
         self.expiry = incoming.expiry;
         self.recorded_at = now;
-        if incoming.send_to.is_some() {
-            self.send_to = incoming.send_to;
-            self.hop_count = incoming.hop_count;
-        }
         self.resend = match (self.resend, incoming.resend) {
             (Some(mut current), new) => {
                 if let Some(new) = new {
@@ -369,11 +345,6 @@ impl<A: AddressExt> SeqnoRequest<A> {
         router_id != self.router_id
             || seqno.partial_cmp(&self.seqno) != Some(core::cmp::Ordering::Less)
     }
-
-    /// Records that the request was forwarded.
-    pub(crate) fn mark_sent(&mut self) {
-        self.send_to = None;
-    }
 }
 
 impl<A: AddressExt> InternallyKeyed for SeqnoRequest<A> {
@@ -431,8 +402,7 @@ mod test {
         )
     }
 
-    /// A request that arrived on `eth1` and is forwarded to a neighbour on `eth0` with 2 hops
-    /// left.
+    /// A request that arrived on `eth1` and is forwarded.
     fn forwarded(now: Instant, seqno: u16) -> Request {
         SeqnoRequest::forwarded(
             now,
@@ -440,8 +410,6 @@ mod test {
             router_id(),
             SeqNo(seqno),
             neighbour("eth1", 2),
-            neighbour("eth0", 1),
-            2,
         )
     }
 
@@ -542,7 +510,7 @@ mod test {
     }
 
     /// A forwarded copy restores the resends too, as `record_resend` does for any record, and
-    /// still has to be forwarded.
+    /// leaves where and with what Hop Count they go out alone.
     #[test]
     fn a_forwarded_request_recorded_over_an_originated_one_keeps_its_resends() {
         let mut request = originated(at(0), 10, "eth0", DELAY);
@@ -550,8 +518,6 @@ mod test {
 
         request.refresh(forwarded(at(3_000), 10));
 
-        assert_eq!(request.send_to, Some(neighbour("eth0", 1)));
-        assert_eq!(request.hop_count, 2);
         assert_eq!(
             request
                 .resend
@@ -560,17 +526,16 @@ mod test {
         );
     }
 
-    /// The originated copy is sent through the request queue, so it must not cancel a forward
-    /// still waiting to go out, nor change the Hop Count that forward carries.
+    /// An originated copy over a forwarded one adds the resends, and widens the reply, which the
+    /// update satisfying an originated request is sent with anyway.
     #[test]
-    fn an_originated_request_recorded_over_a_forwarded_one_leaves_the_forward_alone() {
+    fn an_originated_request_recorded_over_a_forwarded_one_adds_its_resends() {
         let mut request = forwarded(at(0), 10);
 
         request.refresh(originated(at(500), 10, "eth0", DELAY));
 
-        assert_eq!(request.send_to, Some(neighbour("eth0", 1)));
-        assert_eq!(request.hop_count, 2);
         assert!(request.will_resend());
+        assert_eq!(request.next_resend_in(at(500)), Some(DELAY));
         assert_eq!(request.reply_on, None, "the reply now goes everywhere");
     }
 
