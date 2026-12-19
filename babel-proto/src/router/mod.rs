@@ -19,6 +19,7 @@ use crate::data_structures::source::{Source, SourceTable};
 use crate::data_structures::updates::{Update, UpdateQueue};
 use crate::data_types::seqno::SeqNo;
 use crate::data_types::{Address, RouterId};
+use crate::data_views::all_routes::AnyRouteIndex;
 use crate::data_views::{AllRoutesMut, AnyRoute, Selection};
 use crate::error::BabelError;
 use crate::extension::address::AddressExt;
@@ -27,11 +28,13 @@ use crate::extension::{NoExtension, NoStateExtension};
 use crate::metric::Metric;
 use crate::output::TransmitDestination;
 use crate::router::config::BabelRouterConfig;
-use crate::utils::{Instant, ManagedSlice};
+use crate::router::seqno_requests::{LostRoute, SeqnoOrigin, best_remaining};
+use crate::utils::{Instant, InternallyKeyed, ManagedSlice};
 
 pub mod config;
 pub mod handle_input;
 pub mod poll_output;
+pub mod seqno_requests;
 
 pub struct BabelRouter<'storage, P = NoStateExtension, A = NoExtension>
 where
@@ -46,6 +49,9 @@ where
     pub(crate) version_number: u8,
 
     pub(crate) route_seqno: SeqNo,
+
+    /// The Hop Count of the seqno requests this router originates.
+    pub(crate) seqno_request_hop_count: u8,
 
     // Tables
     pub(crate) iface_table: InterfaceTable<'storage, A>,
@@ -142,6 +148,7 @@ where
             magic_number: config.magic_number,
             version_number: config.version,
             route_seqno: config.starting_seqno,
+            seqno_request_hop_count: config.seqno_request_hop_count,
             iface_table: InterfaceTable::new_with_storage(interface_table),
             neighbor_table: NeighbourTable::new_with_storage(neighbour_table),
             pending_seqno: PendingSeqnoRequestTable::new_with_storage(pending_seqno_table),
@@ -318,7 +325,19 @@ where
             &self.neighbor_table,
             &mut self.update_queue,
             &mut self.request_queue,
+            &self.pending_seqno,
         )
+    }
+
+    pub(crate) fn seqno_origin(&mut self) -> SeqnoOrigin<'_, 'storage, A> {
+        SeqnoOrigin {
+            sources: &self.source_table,
+            pending: &mut self.pending_seqno,
+            requests: &mut self.request_queue,
+            interfaces: &self.iface_table,
+            neighbours: &self.neighbor_table,
+            hop_count: self.seqno_request_hop_count,
+        }
     }
 
     /// The recommended route selection procedure as defined in
@@ -327,7 +346,8 @@ where
     ///
     /// Which route wins a destination is decided by [`DestinationGroup::choose`], over originated
     /// and learned routes alike. This method applies each decision and owns its consequences:
-    /// publishing the updates triggered as a result of route selection.
+    /// publishing the updates triggered as a result of route selection, and requesting a new
+    /// seqno when a learned route is lost with no feasible replacement (3.8.2.1).
     ///
     /// [`DestinationGroup::choose`]: crate::data_views::all_routes::DestinationGroup::choose
     fn select_routes(&mut self, now: Instant) {
@@ -357,6 +377,31 @@ where
                 (None, None) => false,
             };
 
+            // 3.8.2.1: starvation.
+            if let (Some((AnyRouteIndex::Learned(lost), _)), None) = (previous, winner) {
+                let learned = || {
+                    group.iter().filter_map(|route| match route {
+                        AnyRoute::Learned(route) => Some(route),
+                        AnyRoute::Originated(_) => None,
+                    })
+                };
+                let lost_route = learned()
+                    .find(|route| route.key() == lost)
+                    .map(LostRoute::of);
+                let best = best_remaining(learned());
+                if let Some(lost_route) = lost_route {
+                    SeqnoOrigin {
+                        sources: &self.source_table,
+                        pending: &mut self.pending_seqno,
+                        requests: &mut self.request_queue,
+                        interfaces: &self.iface_table,
+                        neighbours: &self.neighbor_table,
+                        hop_count: self.seqno_request_hop_count,
+                    }
+                    .after_loss(now, lost_route, best);
+                }
+            }
+
             if changed {
                 self.update_queue.queue_triggered_update(
                     now,
@@ -374,6 +419,11 @@ where
                 {
                     self.pending_seqno
                         .satisfy(&dest, route.source().router_id, route.seqno, None);
+                    self.request_queue.drop_answered_seqno_requests(
+                        &dest,
+                        route.source().router_id,
+                        route.seqno,
+                    );
                 }
             }
         }

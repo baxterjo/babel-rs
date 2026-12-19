@@ -201,13 +201,6 @@ where
                 writer
             ));
 
-            b_trace!("Polling for seqno requests");
-            writer = ok_or_try_send!(self.pending_seqno.poll_for_requests(
-                interface,
-                &mut active_dest,
-                writer
-            ));
-
             b_trace!("Polling for MCAST Hellos");
             writer = ok_or_try_send!(interface.poll_for_mcast_hello(
                 now,
@@ -354,16 +347,21 @@ where
             }
         });
 
-        // Drop the forwarded seqno requests that have outlived their expiry.
-        if let Some(remaining) = self.pending_seqno.poll_tick(now) {
-            next_poll = Some(next_poll.map_or(remaining, |cur| cur.min(remaining)));
-        }
-
         // This is the only place where route selection is done, so polling output is required to
         // update the routing table.
         if self.route_selection_due {
             self.select_routes(now);
             self.route_selection_due = false;
+        }
+
+        // After selection, so a request it just recorded counts towards the wake-up.
+        if let Some(remaining) = self.pending_seqno.poll_tick(
+            now,
+            &mut self.request_queue,
+            &self.iface_table,
+            &self.neighbor_table,
+        ) {
+            next_poll = Some(next_poll.map_or(remaining, |cur| cur.min(remaining)));
         }
 
         // 3.8.2.3: a selected route whose updates are being lost asks the neighbour that advertised

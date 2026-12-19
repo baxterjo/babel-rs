@@ -1,5 +1,6 @@
 use crate::data_structures::interface::{Interface, InterfaceTable};
 use crate::data_structures::neighbour::{Neighbour, NeighbourIndex, NeighbourTable};
+use crate::data_structures::pending_seqno::pending_seqno_table::PendingSeqnoRequestTable;
 use crate::data_structures::requests::{RequestKind, RequestQueue};
 use crate::data_structures::route::RouteError;
 use crate::data_structures::route::route_entry::Route;
@@ -39,11 +40,14 @@ pub const ROUTE_REQUEST_SAME_SOURCE_METRIC_INCREASE: u16 = 384;
 ///
 /// The old metric has to be finite, and the rise at least [`ROUTE_REQUEST_METRIC_INCREASE`]. When
 /// the source stayed the same and the new metric is still finite, babeld only gets as far as the
-/// request once the rise reaches [`ROUTE_REQUEST_SAME_SOURCE_METRIC_INCREASE`].
-///
-/// babeld also gets that far for a smaller same-source rise while a seqno request for the route is
-/// unsatisfied. That case is not reproduced here.
-pub(crate) fn metric_rise_requests_route(old: Metric, new: Metric, source_changed: bool) -> bool {
+/// request once the rise reaches [`ROUTE_REQUEST_SAME_SOURCE_METRIC_INCREASE`], unless the route
+/// answers a pending seqno request (`unsatisfied`).
+pub(crate) fn metric_rise_requests_route(
+    old: Metric,
+    new: Metric,
+    source_changed: bool,
+    unsatisfied: bool,
+) -> bool {
     if !old.is_finite() {
         return false;
     }
@@ -53,6 +57,7 @@ pub(crate) fn metric_rise_requests_route(old: Metric, new: Metric, source_change
     }
     source_changed
         || !new.is_finite()
+        || unsatisfied
         || rise >= u32::from(ROUTE_REQUEST_SAME_SOURCE_METRIC_INCREASE)
 }
 
@@ -172,6 +177,7 @@ where
         neighbours: &NeighbourTable<A>,
         update_queue: &mut UpdateQueue<A>,
         request_queue: &mut RequestQueue<A>,
+        pending: &PendingSeqnoRequestTable<A>,
     ) {
         let smoothing_multiple = self.smoothing_multiple;
         let neighbour_idx = neighbour.key();
@@ -200,7 +206,17 @@ where
             }
 
             if route.selected
-                && metric_rise_requests_route(old_computed, *route.computed_metric(), false)
+                && metric_rise_requests_route(
+                    old_computed,
+                    *route.computed_metric(),
+                    false,
+                    pending.would_satisfy(
+                        now,
+                        route.destination(),
+                        route.source().router_id,
+                        route.seqno,
+                    ),
+                )
             {
                 request_queue.queue_on_all_interfaces(
                     interfaces,

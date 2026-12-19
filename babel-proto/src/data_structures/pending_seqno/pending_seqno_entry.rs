@@ -8,9 +8,44 @@ use crate::extension::address::AddressExt;
 use crate::utils::storage::InternallyKeyed;
 use crate::utils::{Duration, Instant, Timer};
 
-/// How long a forwarded request is remembered: long enough to relay the reply to it and to
-/// recognise the requests it makes redundant. babeld's `REQUEST_TIMEOUT`.
+/// How long a pending request is remembered. babeld's `REQUEST_TIMEOUT`.
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(65);
+
+/// How many times an originated request is resent (Appendix B). babeld's `RESEND_MAX`.
+pub const RESEND_MAX: u8 = 3;
+
+/// Delay before the first resend (Appendix B "Request timeout").
+pub const INITIAL_RESEND_DELAY: Duration = Duration::from_secs(2);
+
+/// Floor on the first resend delay. babeld's.
+pub const MIN_RESEND_DELAY: Duration = Duration::from_millis(20);
+
+/// Cap on the doubling resend delay. babeld's.
+pub const MAX_RESEND_DELAY: Duration = Duration::from_millis(0xFFFF);
+
+/// First resend delay for a request sent on an interface: babeld's `min(2 s, hello / 2)`, at
+/// least [`MIN_RESEND_DELAY`].
+pub(crate) fn resend_delay(hello_interval: Duration) -> Duration {
+    INITIAL_RESEND_DELAY
+        .min(hello_interval / 2)
+        .max(MIN_RESEND_DELAY)
+}
+
+/// 3.2.7 resend state of an originated request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub(crate) struct Resend {
+    /// Resends left.
+    remaining: u8,
+    /// Wait before the next resend. Doubles after each one.
+    delay: Duration,
+    /// When the next resend goes out.
+    next_at: Instant,
+    /// Interface resends are multicast on, `None` for every interface.
+    on: Option<InterfaceHandle>,
+    /// The Hop Count resends go out with.
+    hop_count: u8,
+}
 
 /// 3.2.7-1: [...] This table is indexed by triples of the form (prefix, plen, router-id) [...]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -37,17 +72,14 @@ impl<A: AddressExt> SeqnoRequestIndex<A> {
 /// (prefix, plen, router-id) (see [`SeqnoRequestIndex`]), and every entry in this table contains
 /// the following data:
 ///
-/// Only forwarded requests are recorded, and they are kept the way babeld keeps them (its
-/// `struct resend`): a forwarded request is sent once and never resent — the requester resends
-/// its own — so in place of 3.2.7's retry counter an entry only remembers when it was last
-/// recorded, and is dropped [`REQUEST_TIMEOUT`] after that.
+/// Bookkeeping only: the requests themselves are sent through the
+/// [`RequestQueue`](crate::data_structures::requests::RequestQueue). Forwarded requests are never
+/// resent; originated ones carry [`Resend`] state.
 #[derive(Debug, Clone, Copy)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub struct SeqnoRequest<A: AddressExt> {
-    /// 3.2.7-2.1: the prefix [...] being requested
-    prefix: Address<A>,
-    /// 3.2.7-2.1: the [...] plen [...] being requested
-    prefix_len: u8,
+    /// 3.2.7-2.1: the prefix and plen being requested
+    destination: RouteDestination<A>,
     /// 3.2.7-2.1: the [...] router-id [...] being requested
     router_id: RouterId,
     /// 3.2.7-2.1: the [...] seqno being requested
@@ -56,57 +88,77 @@ pub struct SeqnoRequest<A: AddressExt> {
     ///
     /// Kept the way babeld keeps it: as the interface the request arrived on rather than the
     /// neighbour that sent it. `None` once requests for the same entry have arrived on different
-    /// interfaces, which widens the reply to every interface.
+    /// interfaces, which widens the reply to every interface. Always `None` for an originated
+    /// request.
     reply_on: Option<InterfaceHandle>,
     /// 3.2.7-3: There is one timer associated with each pending seqno request; it governs both the
     /// resending of requests and their expiry
     ///
     /// Restarted every time the request is recorded, and the entry expires when it runs out.
     expiry: Timer,
-    /// When the request was last recorded, and so forwarded.
-    ///
-    /// The redundancy check only holds for a short window after this; see
-    /// [`Self::makes_redundant`].
+    /// When the request was last recorded. See [`Self::makes_redundant`].
     recorded_at: Instant,
-    /// The neighbour the request is still to be forwarded to, `None` once it has been sent.
-    send_to: Option<NeighbourIndex<A>>,
-    /// The Hop Count the forwarded request goes out with.
-    ///
-    /// 3.8.1.2: a forwarded request is sent "with the hop count decreased by one", so this is
-    /// already one less than the Hop Count it arrived with.
-    hop_count: u8,
+    /// `None` for a forwarded request.
+    resend: Option<Resend>,
 }
 
 impl<A: AddressExt> SeqnoRequest<A> {
-    /// A request that arrived from `requester` and is forwarded to `next_hop` on the next poll.
+    /// A request this router originated, resent on `resend_on` until satisfied.
+    pub(crate) fn originated(
+        now: Instant,
+        destination: RouteDestination<A>,
+        router_id: RouterId,
+        seqno: SeqNo,
+        resend_on: InterfaceHandle,
+        hop_count: u8,
+        delay: Duration,
+    ) -> Self {
+        Self {
+            destination,
+            router_id,
+            seqno,
+            reply_on: None,
+            expiry: Timer::from_duration(now, REQUEST_TIMEOUT),
+            recorded_at: now,
+            resend: Some(Resend {
+                remaining: RESEND_MAX,
+                delay,
+                next_at: now + delay,
+                on: Some(resend_on),
+                hop_count,
+            }),
+        }
+    }
+
+    /// A request forwarded on behalf of `requester`.
     pub(crate) fn forwarded(
         now: Instant,
         destination: RouteDestination<A>,
         router_id: RouterId,
         seqno: SeqNo,
         requester: NeighbourIndex<A>,
-        next_hop: NeighbourIndex<A>,
-        hop_count: u8,
     ) -> Self {
         Self {
-            prefix: *destination.prefix(),
-            prefix_len: *destination.prefix_len(),
+            destination,
             router_id,
             seqno,
             reply_on: Some(requester.iface),
             expiry: Timer::from_duration(now, REQUEST_TIMEOUT),
             recorded_at: now,
-            send_to: Some(next_hop),
-            hop_count,
+            resend: None,
         }
     }
 
+    pub(crate) fn destination(&self) -> &RouteDestination<A> {
+        &self.destination
+    }
+
     pub(crate) fn prefix(&self) -> &Address<A> {
-        &self.prefix
+        self.destination.prefix()
     }
 
     pub(crate) fn prefix_len(&self) -> &u8 {
-        &self.prefix_len
+        self.destination.prefix_len()
     }
 
     pub(crate) fn router_id(&self) -> &RouterId {
@@ -122,15 +174,6 @@ impl<A: AddressExt> SeqnoRequest<A> {
         &self.reply_on
     }
 
-    /// The neighbour the request is still to be forwarded to, `None` once it has been sent.
-    pub(crate) fn send_to(&self) -> &Option<NeighbourIndex<A>> {
-        &self.send_to
-    }
-
-    pub(crate) fn hop_count(&self) -> &u8 {
-        &self.hop_count
-    }
-
     pub(crate) fn expiry(&self) -> &Timer {
         &self.expiry
     }
@@ -139,12 +182,10 @@ impl<A: AddressExt> SeqnoRequest<A> {
         self.expiry.is_finished(now)
     }
 
-    /// Records the request again, as babeld's `record_resend` does for one it already holds.
-    ///
-    /// The incoming request is forwarded afresh, so its next hop and Hop Count replace the old
-    /// ones, and the expiry restarts. The seqno is the newer of the two. A request that arrived on
-    /// another interface widens the reply to every interface.
+    /// Merges a new record of the same request, following babeld's `record_resend`: newer seqno,
+    /// restarted expiry, full resends, shorter delay, and interfaces widened when they differ.
     pub(crate) fn refresh(&mut self, incoming: Self) {
+        let now = incoming.recorded_at;
         if self.seqno < incoming.seqno {
             self.seqno = incoming.seqno;
         }
@@ -152,9 +193,58 @@ impl<A: AddressExt> SeqnoRequest<A> {
             self.reply_on = None;
         }
         self.expiry = incoming.expiry;
-        self.recorded_at = incoming.recorded_at;
-        self.send_to = incoming.send_to;
-        self.hop_count = incoming.hop_count;
+        self.recorded_at = now;
+        self.resend = match (self.resend, incoming.resend) {
+            (Some(mut current), new) => {
+                if let Some(new) = new {
+                    current.delay = current.delay.min(new.delay);
+                    if current.on != new.on {
+                        current.on = None;
+                    }
+                }
+                current.remaining = RESEND_MAX;
+                current.next_at = now + current.delay;
+                Some(current)
+            }
+            (None, new) => new,
+        };
+    }
+
+    /// Whether resends are left.
+    pub(crate) fn will_resend(&self) -> bool {
+        self.resend.is_some_and(|resend| resend.remaining > 0)
+    }
+
+    /// Time until the next resend, if any.
+    pub(crate) fn next_resend_in(&self, now: Instant) -> Option<Duration> {
+        self.resend
+            .filter(|resend| resend.remaining > 0)
+            .map(|resend| {
+                if resend.next_at > now {
+                    resend.next_at - now
+                } else {
+                    Duration::ZERO
+                }
+            })
+    }
+
+    /// Consumes the resend due at `now`, returning its interface (`None` for all) and Hop Count.
+    /// The delay doubles between resends, so they go out 2, 6 and 14 s after the first send.
+    pub(crate) fn take_due_resend(
+        &mut self,
+        now: Instant,
+    ) -> Option<(Option<InterfaceHandle>, u8)> {
+        if self.is_expired(now) {
+            return None;
+        }
+        let resend = self.resend.as_mut()?;
+        if resend.remaining == 0 || resend.next_at > now {
+            return None;
+        }
+        resend.remaining -= 1;
+        resend.delay = (resend.delay * 2).min(MAX_RESEND_DELAY);
+        resend.next_at = now + resend.delay;
+        Some((resend.on, resend.hop_count))
     }
 
     /// Whether a request for `seqno` that arrived on `iface` adds nothing to this one.
@@ -169,9 +259,9 @@ impl<A: AddressExt> SeqnoRequest<A> {
     /// neighbours asking at once. It is deliberately much shorter than the entry's lifetime: a
     /// forwarded request is sent once and never resent, so if it is lost, the requester's own
     /// resends, seconds later, are the only way the request gets through again (3.8.1.2:
-    /// "subsequent copies may be forwarded to a different neighbour"). babeld suppresses those for
-    /// the entry's whole lifetime, because its `max > 0` branch assumes the entry will be resent,
-    /// which a forwarded one never is.
+    /// "subsequent copies may be forwarded to a different neighbour").
+    ///
+    /// An entry that [will be resent](Self::will_resend) stays redundant past the window.
     pub(crate) fn makes_redundant(
         &self,
         now: Instant,
@@ -180,7 +270,7 @@ impl<A: AddressExt> SeqnoRequest<A> {
         window: Duration,
     ) -> bool {
         !self.is_expired(now)
-            && now - self.recorded_at < window
+            && (self.will_resend() || now - self.recorded_at < window)
             // Two seqnos 2^15 apart do not compare, and neither is then smaller than the other.
             && self.seqno.partial_cmp(&seqno) != Some(core::cmp::Ordering::Less)
             && self.reply_on.is_none_or(|reply_on| reply_on == iface)
@@ -195,20 +285,214 @@ impl<A: AddressExt> SeqnoRequest<A> {
         router_id != self.router_id
             || seqno.partial_cmp(&self.seqno) != Some(core::cmp::Ordering::Less)
     }
-
-    /// Records that the request was forwarded.
-    pub(crate) fn mark_sent(&mut self) {
-        self.send_to = None;
-    }
 }
 
 impl<A: AddressExt> InternallyKeyed for SeqnoRequest<A> {
     type Key = SeqnoRequestIndex<A>;
     fn key(&self) -> Self::Key {
-        SeqnoRequestIndex {
-            prefix: self.prefix,
-            prefix_len: self.prefix_len,
-            router_id: self.router_id,
+        SeqnoRequestIndex::new(&self.destination, self.router_id)
+    }
+}
+
+#[cfg(all(test, any(feature = "std", feature = "alloc")))]
+mod test {
+    use core::net::Ipv6Addr;
+
+    use super::*;
+    use crate::extension::NoExtension;
+
+    const HOPS: u8 = 64;
+    const DELAY: Duration = INITIAL_RESEND_DELAY;
+
+    type Request = SeqnoRequest<NoExtension>;
+
+    fn at(millis: u64) -> Instant {
+        Instant::from_secs(0) + Duration::from_millis(millis)
+    }
+
+    fn iface(name: &str) -> InterfaceHandle {
+        InterfaceHandle::try_from(name).expect("bad interface handle")
+    }
+
+    fn destination() -> RouteDestination<NoExtension> {
+        RouteDestination::new(Ipv6Addr::new(0xfd0a, 0, 0, 0, 0, 0, 0, 0).into(), 64)
+            .expect("bad destination")
+    }
+
+    fn router_id() -> RouterId {
+        RouterId::try_from("origin").expect("bad router id")
+    }
+
+    fn neighbour(name: &str, last: u16) -> NeighbourIndex<NoExtension> {
+        NeighbourIndex {
+            iface: iface(name),
+            addr: Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, last).into(),
         }
+    }
+
+    fn originated(now: Instant, seqno: u16, on: &str, delay: Duration) -> Request {
+        SeqnoRequest::originated(
+            now,
+            destination(),
+            router_id(),
+            SeqNo(seqno),
+            iface(on),
+            HOPS,
+            delay,
+        )
+    }
+
+    /// A request that arrived on `eth1` and is forwarded.
+    fn forwarded(now: Instant, seqno: u16) -> Request {
+        SeqnoRequest::forwarded(
+            now,
+            destination(),
+            router_id(),
+            SeqNo(seqno),
+            neighbour("eth1", 2),
+        )
+    }
+
+    /// The times, in milliseconds, at which `request` resends over `0..until`, stepping 100 ms.
+    fn resend_times(request: &mut Request, until: u64) -> alloc::vec::Vec<u64> {
+        (0..until)
+            .step_by(100)
+            .filter(|&millis| request.take_due_resend(at(millis)).is_some())
+            .collect()
+    }
+
+    #[test]
+    fn the_first_resend_waits_two_seconds_or_half_the_hello_interval() {
+        assert_eq!(resend_delay(Duration::from_secs(600)), INITIAL_RESEND_DELAY);
+        assert_eq!(
+            resend_delay(Duration::from_secs(1)),
+            Duration::from_millis(500)
+        );
+        assert_eq!(resend_delay(Duration::from_millis(10)), MIN_RESEND_DELAY);
+    }
+
+    #[test]
+    fn an_originated_request_resends_with_a_doubling_delay_up_to_resend_max_times() {
+        let mut request = originated(at(0), 10, "eth0", DELAY);
+        assert!(request.will_resend());
+        assert_eq!(request.next_resend_in(at(0)), Some(DELAY));
+
+        assert_eq!(resend_times(&mut request, 60_000), [2_000, 6_000, 14_000]);
+        assert!(!request.will_resend());
+        assert_eq!(request.next_resend_in(at(14_000)), None);
+    }
+
+    #[test]
+    fn a_resend_goes_out_on_the_recorded_interface_with_the_recorded_hop_count() {
+        let mut request = originated(at(0), 10, "eth0", DELAY);
+        assert_eq!(
+            request.take_due_resend(at(2_000)),
+            Some((Some(iface("eth0")), HOPS))
+        );
+    }
+
+    #[test]
+    fn a_forwarded_request_is_never_resent() {
+        let mut request = forwarded(at(0), 10);
+        assert!(!request.will_resend());
+        assert_eq!(request.next_resend_in(at(0)), None);
+        assert_eq!(resend_times(&mut request, 60_000), []);
+    }
+
+    #[test]
+    fn an_expired_request_is_not_resent() {
+        let mut request = originated(at(0), 10, "eth0", REQUEST_TIMEOUT);
+        let after_expiry = at(0) + REQUEST_TIMEOUT;
+        assert_eq!(request.take_due_resend(after_expiry), None);
+    }
+
+    #[test]
+    fn recording_again_keeps_the_shorter_delay_and_restores_the_resends() {
+        let mut request = originated(at(0), 10, "eth0", DELAY);
+        assert!(request.take_due_resend(at(2_000)).is_some());
+        // Now 2 resends left, 4 s apart.
+
+        request.refresh(originated(at(3_000), 10, "eth0", DELAY));
+
+        assert_eq!(
+            request
+                .resend
+                .map(|resend| (resend.remaining, resend.delay)),
+            Some((RESEND_MAX, DELAY))
+        );
+        assert_eq!(
+            resend_times(&mut request, 60_000)
+                .into_iter()
+                .filter(|&millis| millis >= 3_000)
+                .collect::<alloc::vec::Vec<_>>(),
+            [5_000, 9_000, 17_000]
+        );
+    }
+
+    #[test]
+    fn recording_again_keeps_the_newer_seqno() {
+        let mut request = originated(at(0), 11, "eth0", DELAY);
+        request.refresh(originated(at(1_000), 10, "eth0", DELAY));
+        assert_eq!(request.seqno, SeqNo(11));
+        request.refresh(originated(at(1_000), 12, "eth0", DELAY));
+        assert_eq!(request.seqno, SeqNo(12));
+    }
+
+    #[test]
+    fn resends_recorded_on_different_interfaces_widen_to_every_interface() {
+        let mut request = originated(at(0), 10, "eth0", DELAY);
+        request.refresh(originated(at(0), 10, "eth1", DELAY));
+        assert_eq!(request.take_due_resend(at(2_000)), Some((None, HOPS)));
+    }
+
+    #[test]
+    fn a_forwarded_request_recorded_over_an_originated_one_keeps_its_resends() {
+        let mut request = originated(at(0), 10, "eth0", DELAY);
+        assert!(request.take_due_resend(at(2_000)).is_some());
+
+        request.refresh(forwarded(at(3_000), 10));
+
+        assert_eq!(
+            request
+                .resend
+                .map(|resend| (resend.remaining, resend.on, resend.hop_count)),
+            Some((RESEND_MAX, Some(iface("eth0")), HOPS))
+        );
+    }
+
+    #[test]
+    fn an_originated_request_recorded_over_a_forwarded_one_adds_its_resends() {
+        let mut request = forwarded(at(0), 10);
+
+        request.refresh(originated(at(500), 10, "eth0", DELAY));
+
+        assert!(request.will_resend());
+        assert_eq!(request.next_resend_in(at(500)), Some(DELAY));
+        assert_eq!(request.reply_on, None, "the reply now goes everywhere");
+    }
+
+    #[test]
+    fn only_a_request_that_will_be_resent_stays_redundant_past_the_window() {
+        let window = Duration::from_secs(1);
+        let later = at(1_500);
+
+        let originated = originated(at(0), 10, "eth0", DELAY);
+        assert!(originated.makes_redundant(later, SeqNo(9), iface("eth1"), window));
+        assert!(
+            !originated.makes_redundant(later, SeqNo(11), iface("eth1"), window),
+            "a newer seqno is not redundant"
+        );
+
+        let forwarded = forwarded(at(0), 10);
+        assert!(!forwarded.makes_redundant(later, SeqNo(9), iface("eth1"), window));
+    }
+
+    #[test]
+    fn a_request_out_of_resends_is_only_redundant_within_the_window() {
+        let window = Duration::from_secs(1);
+        let mut request = originated(at(0), 10, "eth0", DELAY);
+        let _ = resend_times(&mut request, 60_000);
+
+        assert!(!request.makes_redundant(at(20_000), SeqNo(9), iface("eth0"), window));
     }
 }

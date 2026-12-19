@@ -51,6 +51,18 @@ impl<A: AddressExt> SourceTable<'_, A> {
         incoming_feasibility < source.feasibility
     }
 
+    /// The feasibility distance recorded for `idx`, if this router has advertised it.
+    pub(crate) fn feasibility(&self, idx: &SourceIndex<A>) -> Option<Feasibility> {
+        self.inner.get_by_key(idx).map(|source| source.feasibility)
+    }
+
+    /// The seqno to request for `idx`: the source table's plus 1 (3.8.2.1), or `heard` unchanged if
+    /// there is no entry (babeld's infinite-metric source).
+    pub(crate) fn requested_seqno(&self, idx: &SourceIndex<A>, heard: SeqNo) -> SeqNo {
+        self.feasibility(idx)
+            .map_or(heard, |feasibility| feasibility.seqno + 1)
+    }
+
     /// Source table maintenance as described in
     /// [Section 3.7.3](https://datatracker.ietf.org/doc/html/rfc8966#name-maintaining-feasibility-dis)
     pub(crate) fn perform_maintenance(

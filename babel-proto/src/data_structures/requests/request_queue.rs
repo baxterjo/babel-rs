@@ -1,7 +1,10 @@
 use crate::data_structures::interface::{Interface, InterfaceTable};
 use crate::data_structures::neighbour::NeighbourTable;
 use crate::data_structures::requests::{OutgoingRequest, RequestKind};
+use crate::data_types::RouterId;
 use crate::data_types::address_encoding::AddressEncoding;
+use crate::data_types::destination::RouteDestination;
+use crate::data_types::seqno::SeqNo;
 use crate::extension::address::AddressExt;
 use crate::output::TransmitDestination;
 use crate::packet::writer::ready::Ready;
@@ -100,6 +103,32 @@ impl<'storage, A: AddressExt> RequestQueue<'storage, A> {
         owed
     }
 
+    /// Drops queued seqno requests for `destination` that a route from `router_id` at `seqno`
+    /// already answers, so they are never sent.
+    pub(crate) fn drop_answered_seqno_requests(
+        &mut self,
+        destination: &RouteDestination<A>,
+        router_id: RouterId,
+        seqno: SeqNo,
+    ) {
+        self.inner.retain(|request| {
+            let RequestKind::Seqno {
+                destination: requested,
+                router_id: requested_id,
+                seqno: requested_seqno,
+                ..
+            } = request.kind
+            else {
+                return true;
+            };
+            // Two seqnos 2^15 apart do not compare, and neither is then smaller than the other.
+            let answered = requested == *destination
+                && (requested_id != router_id
+                    || seqno.partial_cmp(&requested_seqno) != Some(core::cmp::Ordering::Less));
+            !answered
+        });
+    }
+
     /// Whether any request is waiting to be written.
     pub(crate) fn has_pending(&self) -> bool {
         self.inner.iter().next().is_some()
@@ -108,8 +137,13 @@ impl<'storage, A: AddressExt> RequestQueue<'storage, A> {
     fn insert(&mut self, request: OutgoingRequest<A>) -> bool {
         match self.inner.insert(request) {
             Ok(()) => true,
-            // The same request is already waiting to go out, and one copy answers both.
-            Err(InsertError::Duplicate(_)) => true,
+            // Already queued: keep the newer copy. Same key, so the table stays sorted.
+            Err(InsertError::Duplicate(request)) => {
+                if let Some(existing) = self.inner.get_mut_by_key(&request.key()) {
+                    *existing = request;
+                }
+                true
+            }
             Err(InsertError::Full(request)) => {
                 b_debug!("Request queue is full, dropping {:?}", request.key());
                 false
@@ -179,6 +213,36 @@ impl<'storage, A: AddressExt> RequestQueue<'storage, A> {
 
                     writer = writer
                         .write_route_request(ae.into(), plen, prefix)?
+                        .finish_tlv()?;
+                }
+                RequestKind::Seqno {
+                    destination,
+                    router_id,
+                    seqno,
+                    hop_count,
+                } => {
+                    let (ae, prefix) = destination.request_prefix();
+
+                    b_debug!(
+                        "[SEND] SeqnoRequest - iface: {:?}, dest: {:?} - destination: {:?}, \
+                         seqno: {:?}, hop_count: {}, router_id: {:?}",
+                        interface.key(),
+                        active_dest,
+                        destination,
+                        seqno,
+                        hop_count,
+                        router_id
+                    );
+
+                    writer = writer
+                        .write_seqno_request(
+                            ae.into(),
+                            *destination.prefix_len(),
+                            seqno,
+                            hop_count,
+                            router_id,
+                            prefix,
+                        )?
                         .finish_tlv()?;
                 }
             }
@@ -568,6 +632,60 @@ mod test {
             ),
             "an unknown interface drops the request"
         );
+    }
+
+    #[test]
+    fn an_answered_seqno_request_is_dropped_before_it_is_sent() {
+        let (interfaces, neighbours) = tables(false);
+        let destination = dest(Ipv6Addr::new(0xfd0a, 0, 0, 0, 0, 0, 0, 0), 64);
+        let other = dest(Ipv6Addr::new(0xfd0b, 0, 0, 0, 0, 0, 0, 0), 64);
+        let origin = RouterId::try_from("origin").expect("router id");
+        let seqno_request = |destination| RequestKind::Seqno {
+            destination,
+            router_id: origin,
+            seqno: SeqNo(20),
+            hop_count: 2,
+        };
+        let queued = |queue: &Queue| queue.inner.iter().map(|r| r.kind).collect::<Vec<_>>();
+
+        let mut queue = Queue::new_with_storage(Vec::new());
+        for kind in [
+            seqno_request(destination),
+            seqno_request(other),
+            RequestKind::Route(Some(destination)),
+        ] {
+            queue_ok(
+                &mut queue,
+                &interfaces,
+                &neighbours,
+                TransmitDestination::Unicast(nbr(IFACE_1, NEIGHBOUR_1)),
+                kind,
+            );
+        }
+
+        queue.drop_answered_seqno_requests(&destination, origin, SeqNo(19));
+        assert_eq!(queued(&queue).len(), 3, "an older seqno answers nothing");
+
+        queue.drop_answered_seqno_requests(&destination, origin, SeqNo(20));
+        assert_eq!(
+            queued(&queue),
+            [RequestKind::Route(Some(destination)), seqno_request(other)]
+        );
+
+        let mut queue = Queue::new_with_storage(Vec::new());
+        queue_ok(
+            &mut queue,
+            &interfaces,
+            &neighbours,
+            TransmitDestination::Multicast(handle(IFACE_1)),
+            seqno_request(destination),
+        );
+        queue.drop_answered_seqno_requests(
+            &destination,
+            RouterId::try_from("another").expect("router id"),
+            SeqNo(1),
+        );
+        assert!(!queue.has_pending(), "another router-id answers it");
     }
 
     #[test]

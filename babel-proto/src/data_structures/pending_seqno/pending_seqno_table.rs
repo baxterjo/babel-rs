@@ -1,12 +1,12 @@
-use crate::data_structures::interface::{Interface, InterfaceHandle};
+use crate::data_structures::interface::{InterfaceHandle, InterfaceTable};
+use crate::data_structures::neighbour::NeighbourTable;
 use crate::data_structures::pending_seqno::pending_seqno_entry::{SeqnoRequest, SeqnoRequestIndex};
+use crate::data_structures::requests::{RequestKind, RequestQueue};
 use crate::data_types::RouterId;
 use crate::data_types::destination::RouteDestination;
 use crate::data_types::seqno::SeqNo;
 use crate::extension::address::AddressExt;
-use crate::packet::writer::ready::Ready;
-use crate::packet::writer::{PacketWriterError, PacketWriterStep};
-use crate::utils::destination::DestAddr;
+use crate::output::TransmitDestination;
 use crate::utils::storage::{InsertError, Table};
 use crate::utils::{Duration, Instant, InternallyKeyed, ManagedSlice};
 
@@ -48,8 +48,7 @@ where
             .is_some_and(|request| request.makes_redundant(now, seqno, iface, window))
     }
 
-    /// Records a forwarded request, refreshing the entry already held for the same (prefix,
-    /// plen, router-id) if there is one.
+    /// Records a request, merging it into any entry already held for it.
     pub(crate) fn record(
         &mut self,
         now: Instant,
@@ -117,76 +116,50 @@ where
         })
     }
 
-    /// Drops every request that has outlived its expiry, and returns how long until the next one
-    /// does.
-    pub(crate) fn poll_tick(&mut self, now: Instant) -> Option<Duration> {
+    /// Drops expired requests, queues due resends as multicasts, and returns the time until the
+    /// next expiry or resend.
+    pub(crate) fn poll_tick(
+        &mut self,
+        now: Instant,
+        request_queue: &mut RequestQueue<A>,
+        interfaces: &InterfaceTable<A>,
+        neighbours: &NeighbourTable<A>,
+    ) -> Option<Duration> {
         let mut next_poll: Option<Duration> = None;
-        self.inner.retain(|request| {
+        self.inner.retain_mut(|request| {
             let Some(remaining) = request.expiry().time_remaining(now) else {
                 b_debug!("Seqno request expired - {:?}", request.key());
                 return false;
             };
-            next_poll = Some(next_poll.map_or(remaining, |cur| cur.min(remaining)));
+
+            if let Some((on, hop_count)) = request.take_due_resend(now) {
+                b_debug!("Resending seqno request - {:?}", request.key());
+                let kind = RequestKind::Seqno {
+                    destination: *request.destination(),
+                    router_id: *request.router_id(),
+                    seqno: *request.seqno(),
+                    hop_count,
+                };
+                // Best effort, like babeld.
+                match on {
+                    Some(iface) => {
+                        let _ = request_queue.queue(
+                            interfaces,
+                            neighbours,
+                            TransmitDestination::Multicast(iface),
+                            kind,
+                        );
+                    }
+                    None => request_queue.queue_on_all_interfaces(interfaces, neighbours, kind),
+                }
+            }
+
+            let next = request
+                .next_resend_in(now)
+                .map_or(remaining, |resend| resend.min(remaining));
+            next_poll = Some(next_poll.map_or(next, |cur| cur.min(next)));
             true
         });
         next_poll
-    }
-
-    /// Writes every request still to be forwarded to a neighbour on `interface`.
-    ///
-    /// 3.8.1.2: "the node decrements the hop count and sends the request in a unicast packet
-    /// destined to the selected neighbour", so only one next hop's requests fit in a packet; the
-    /// rest wait for the next poll, which the packet already claiming the destination guarantees.
-    pub(crate) fn poll_for_requests<'output>(
-        &mut self,
-        interface: &Interface<A>,
-        active_dest: &mut DestAddr<A>,
-        mut writer: PacketWriterStep<'output, Ready>,
-    ) -> Result<
-        PacketWriterStep<'output, Ready>,
-        (PacketWriterError, PacketWriterStep<'output, Ready>),
-    > {
-        for request in self.inner.iter_mut() {
-            let Some(send_to) = *request.send_to() else {
-                continue;
-            };
-            if send_to.iface != interface.key() {
-                continue;
-            }
-
-            if let Err(err) = active_dest.claim(DestAddr::Unicast(send_to.addr)) {
-                b_trace!("Err: {}", err);
-                continue;
-            }
-
-            let (ae, prefix) = request.prefix().request_prefix(*request.prefix_len());
-
-            b_debug!(
-                "[SEND] SeqnoRequest - iface: {:?}, dest: {:?} - prefix: {:?}, plen: {}, seqno: \
-                 {:?}, hop_count: {}, router_id: {:?}",
-                interface.key(),
-                active_dest,
-                request.prefix(),
-                request.prefix_len(),
-                request.seqno(),
-                request.hop_count(),
-                request.router_id()
-            );
-
-            writer = writer
-                .write_seqno_request(
-                    ae.into(),
-                    *request.prefix_len(),
-                    *request.seqno(),
-                    *request.hop_count(),
-                    *request.router_id(),
-                    prefix,
-                )?
-                .finish_tlv()?;
-
-            request.mark_sent();
-        }
-
-        Ok(writer)
     }
 }
