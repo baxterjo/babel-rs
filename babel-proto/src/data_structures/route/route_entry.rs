@@ -56,11 +56,8 @@ pub struct Route<A: AddressExt> {
     /// The smoothed metric for hysteresis
     smoothed_metric: Metric,
 
-    /// The computed metric as it last stood while finite, or infinity if it never was.
-    ///
-    /// A retraction, expiry, or lost neighbour drives the computed metric to infinity before route
-    /// selection sees the route was lost, and what to do about losing it (3.8.2.1) depends on how
-    /// good the route was before that: babeld's `oldmetric` in `route_lost`.
+    /// The last finite computed metric, or infinity if there was none. babeld's `oldmetric` when
+    /// the route is lost.
     last_finite_metric: Metric,
 
     /// The instant the last smoothed metric was calculated.
@@ -168,9 +165,6 @@ impl<A: AddressExt> Route<A> {
         &self.smoothed_metric
     }
 
-    /// The computed metric as it last stood while finite, or infinity if it never was. It survives
-    /// a retraction, an expiry, or the loss of the neighbour, so it is what the route was worth
-    /// before it was lost.
     pub(crate) fn last_finite_metric(&self) -> &Metric {
         &self.last_finite_metric
     }

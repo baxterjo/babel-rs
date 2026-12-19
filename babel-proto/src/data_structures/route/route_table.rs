@@ -28,13 +28,11 @@ pub const METRIC_DIFFERENCE_THRESHOLD: Metric = Metric::from_raw(100);
 pub const ROUTE_REQUEST_METRIC_INCREASE: u16 = 288;
 
 /// How far a selected route's metric has to rise, with the same source and staying finite, before
-/// this router multicasts a Route Request for its destination, unless the route answers a pending
-/// seqno request.
+/// this router multicasts a Route Request for its destination.
 ///
 /// babeld's `send_triggered_update` returns early for such a change below 384 ("Don't fret about
 /// trivialities") before it reaches the [`ROUTE_REQUEST_METRIC_INCREASE`] check, so this is the
-/// threshold babeld effectively applies. It gets past that early return for a route that answers
-/// an unsatisfied seqno request, and then only [`ROUTE_REQUEST_METRIC_INCREASE`] applies.
+/// threshold babeld effectively applies.
 pub const ROUTE_REQUEST_SAME_SOURCE_METRIC_INCREASE: u16 = 384;
 
 /// Whether the selected route's metric moving from `old` to `new` is worth a multicast Route
@@ -42,10 +40,8 @@ pub const ROUTE_REQUEST_SAME_SOURCE_METRIC_INCREASE: u16 = 384;
 ///
 /// The old metric has to be finite, and the rise at least [`ROUTE_REQUEST_METRIC_INCREASE`]. When
 /// the source stayed the same and the new metric is still finite, babeld only gets as far as the
-/// request once the rise reaches [`ROUTE_REQUEST_SAME_SOURCE_METRIC_INCREASE`], or while the route
-/// answers a seqno request still waiting in the pending seqno table (`unsatisfied`: babeld's
-/// `unsatisfied_request`, which is
-/// [`PendingSeqnoRequestTable::would_satisfy`]).
+/// request once the rise reaches [`ROUTE_REQUEST_SAME_SOURCE_METRIC_INCREASE`], unless the route
+/// answers a pending seqno request (`unsatisfied`).
 pub(crate) fn metric_rise_requests_route(
     old: Metric,
     new: Metric,
@@ -167,8 +163,7 @@ where
     /// to compare against, so `handle_update` makes that check itself.
     ///
     /// `interfaces` and `neighbours` are only there for that queueing — a triggered update goes to
-    /// every neighbour on every interface, not just the one whose link cost moved. `pending` tells
-    /// whether a route answers a seqno request still waiting, which lowers the rise that asks.
+    /// every neighbour on every interface, not just the one whose link cost moved.
     #[allow(
         clippy::too_many_arguments,
         reason = "the tables every outgoing queue needs to reach its neighbours"

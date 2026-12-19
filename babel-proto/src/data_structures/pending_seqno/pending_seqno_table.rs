@@ -48,8 +48,7 @@ where
             .is_some_and(|request| request.makes_redundant(now, seqno, iface, window))
     }
 
-    /// Records a forwarded or originated request, refreshing the entry already held for the same
-    /// (prefix, plen, router-id) if there is one (see [`SeqnoRequest::refresh`]).
+    /// Records a request, merging it into any entry already held for it.
     pub(crate) fn record(
         &mut self,
         now: Instant,
@@ -117,13 +116,8 @@ where
         })
     }
 
-    /// Drops every request that has outlived its expiry, queues every resend that is due, and
-    /// returns how long until the next expiry or resend.
-    ///
-    /// This table writes nothing itself: resends go through `request_queue`, as every other seqno
-    /// request does. As babeld's `do_resend` does, a resend is multicast on the interface the
-    /// request was recorded on (one unicast copy per neighbour if it prefers unicast), or on every
-    /// interface, and the request queue already fans a request out that way.
+    /// Drops expired requests, queues due resends as multicasts, and returns the time until the
+    /// next expiry or resend.
     pub(crate) fn poll_tick(
         &mut self,
         now: Instant,
@@ -146,8 +140,7 @@ where
                     seqno: *request.seqno(),
                     hop_count,
                 };
-                // Best effort, as babeld's resends are: the resend is counted either way, and the
-                // ones still to come carry the request if this copy is lost.
+                // Best effort, like babeld.
                 match on {
                     Some(iface) => {
                         let _ = request_queue.queue(

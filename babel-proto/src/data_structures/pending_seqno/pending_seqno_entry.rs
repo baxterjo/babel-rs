@@ -8,61 +8,40 @@ use crate::extension::address::AddressExt;
 use crate::utils::storage::InternallyKeyed;
 use crate::utils::{Duration, Instant, Timer};
 
-/// How long a request is remembered: long enough to relay the reply to a forwarded one, to resend
-/// an originated one, and to recognise the requests either makes redundant. babeld's
-/// `REQUEST_TIMEOUT`.
+/// How long a pending request is remembered. babeld's `REQUEST_TIMEOUT`.
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(65);
 
-/// How many times an originated request is resent while it stays unsatisfied.
-///
-/// 3.2.7 only asks for "a small integer"; Appendix B suggests "up to a maximum of three times".
-/// babeld's `RESEND_MAX`.
+/// How many times an originated request is resent (Appendix B). babeld's `RESEND_MAX`.
 pub const RESEND_MAX: u8 = 3;
 
-/// The longest an originated request waits before its first resend.
-///
-/// Appendix B, "Request timeout": "initially 2 seconds, doubled every time a request is resent".
+/// Delay before the first resend (Appendix B "Request timeout").
 pub const INITIAL_RESEND_DELAY: Duration = Duration::from_secs(2);
 
-/// The shortest an originated request waits before its first resend, however short the Hello
-/// interval. babeld's floor on `resend_delay`.
+/// Floor on the first resend delay. babeld's.
 pub const MIN_RESEND_DELAY: Duration = Duration::from_millis(20);
 
-/// The longest the wait between two resends grows to. babeld keeps the delay in a 16-bit count of
-/// milliseconds.
+/// Cap on the doubling resend delay. babeld's.
 pub const MAX_RESEND_DELAY: Duration = Duration::from_millis(0xFFFF);
 
-/// How long an originated request sent on an interface with Hello interval `hello_interval` waits
-/// before its first resend.
-///
-/// [`INITIAL_RESEND_DELAY`], shortened to half the Hello interval on a fast link and never below
-/// [`MIN_RESEND_DELAY`], as babeld derives `resend_delay`. babeld takes the Hello interval from
-/// its defaults; here it is the interface's own.
+/// First resend delay for a request sent on an interface: babeld's `min(2 s, hello / 2)`, at
+/// least [`MIN_RESEND_DELAY`].
 pub(crate) fn resend_delay(hello_interval: Duration) -> Duration {
     INITIAL_RESEND_DELAY
         .min(hello_interval / 2)
         .max(MIN_RESEND_DELAY)
 }
 
-/// The resend state of a request this router originated.
-///
-/// 3.2.7: "a small integer indicating the number of times that this request will be resent if it
-/// remains unsatisfied", and the timer that "governs [...] the resending of requests".
+/// 3.2.7 resend state of an originated request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub(crate) struct Resend {
-    /// How many more times the request is resent.
+    /// Resends left.
     remaining: u8,
-    /// How long after the last send the next resend goes out. Doubles after each resend.
+    /// Wait before the next resend. Doubles after each one.
     delay: Duration,
     /// When the next resend goes out.
     next_at: Instant,
-    /// The interface resends go out on, `None` for every interface.
-    ///
-    /// As in babeld's `do_resend`, a resend is multicast on the interface the request was first
-    /// sent on (one unicast copy per neighbour if it prefers unicast), so it is no longer tied to
-    /// the one neighbour that may have lost it. Requests recorded on different interfaces widen
-    /// this to every interface.
+    /// Interface resends are multicast on, `None` for every interface.
     on: Option<InterfaceHandle>,
     /// The Hop Count resends go out with.
     hop_count: u8,
@@ -93,22 +72,9 @@ impl<A: AddressExt> SeqnoRequestIndex<A> {
 /// (prefix, plen, router-id) (see [`SeqnoRequestIndex`]), and every entry in this table contains
 /// the following data:
 ///
-/// An entry is bookkeeping only: it never writes a TLV. Every seqno request this router sends,
-/// forwarded or originated, first send or resend, goes out through the
-/// [`RequestQueue`](crate::data_structures::requests::RequestQueue). The entry is what the router
-/// checks later requests against (redundancy), matches replies against (satisfaction), and
-/// schedules resends from.
-///
-/// Entries are kept the way babeld keeps them (its `struct resend`), and are dropped
-/// [`REQUEST_TIMEOUT`] after they were last recorded:
-///
-/// * A forwarded request is sent once and never resent — the requester resends its own — so it has
-///   no resend state, and only remembers who is owed the reply and when it was last recorded.
-/// * An originated request (3.8.2.1) carries 3.2.7's retry counter in its [`Resend`] state, and the
-///   entry decides when a resend is due.
-///
-/// The seqno requests sent for unfeasible updates (3.8.2.2) are not recorded at all, as in babeld:
-/// the next unfeasible update from the same neighbour asks again, so there is nothing to resend.
+/// Bookkeeping only: the requests themselves are sent through the
+/// [`RequestQueue`](crate::data_structures::requests::RequestQueue). Forwarded requests are never
+/// resent; originated ones carry [`Resend`] state.
 #[derive(Debug, Clone, Copy)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub struct SeqnoRequest<A: AddressExt> {
@@ -122,29 +88,22 @@ pub struct SeqnoRequest<A: AddressExt> {
     ///
     /// Kept the way babeld keeps it: as the interface the request arrived on rather than the
     /// neighbour that sent it. `None` once requests for the same entry have arrived on different
-    /// interfaces, which widens the reply to every interface.
-    ///
-    /// An originated request has no requester, and is `None` too: the update that satisfies it is
-    /// sent on every interface (see `BabelRouter::satisfy_pending_seqno`), and only an update sent
-    /// on every interface clears it.
+    /// interfaces, which widens the reply to every interface. Always `None` for an originated
+    /// request.
     reply_on: Option<InterfaceHandle>,
     /// 3.2.7-3: There is one timer associated with each pending seqno request; it governs both the
     /// resending of requests and their expiry
     ///
     /// Restarted every time the request is recorded, and the entry expires when it runs out.
     expiry: Timer,
-    /// When the request was last recorded, and so forwarded.
-    ///
-    /// The redundancy check only holds for a short window after this; see
-    /// [`Self::makes_redundant`].
+    /// When the request was last recorded. See [`Self::makes_redundant`].
     recorded_at: Instant,
-    /// How an originated request is resent, `None` for a forwarded one.
+    /// `None` for a forwarded request.
     resend: Option<Resend>,
 }
 
 impl<A: AddressExt> SeqnoRequest<A> {
-    /// A request this router originated, already queued to go out, and resent on `resend_on`
-    /// every `delay` (doubling) until it is satisfied or out of resends.
+    /// A request this router originated, resent on `resend_on` until satisfied.
     pub(crate) fn originated(
         now: Instant,
         destination: RouteDestination<A>,
@@ -171,7 +130,7 @@ impl<A: AddressExt> SeqnoRequest<A> {
         }
     }
 
-    /// A request that arrived from `requester` and is being forwarded on its behalf.
+    /// A request forwarded on behalf of `requester`.
     pub(crate) fn forwarded(
         now: Instant,
         destination: RouteDestination<A>,
@@ -223,18 +182,8 @@ impl<A: AddressExt> SeqnoRequest<A> {
         self.expiry.is_finished(now)
     }
 
-    /// Records the request again, as babeld's `record_resend` does for one it already holds.
-    ///
-    /// The expiry restarts, and the seqno is the newer of the two. A request that arrived on
-    /// another interface widens the reply to every interface.
-    ///
-    /// Resend state follows `record_resend`: every record restores the full [`RESEND_MAX`]
-    /// resends and restarts the wait for the next one. When both requests resend, the shorter
-    /// delay is kept, and resends recorded on different interfaces widen to every interface.
-    ///
-    /// babeld keeps the old interface and router-id when the request it already holds asks for a
-    /// newer seqno. Here the reply is widened all the same, so that the requester on the new
-    /// interface still hears it.
+    /// Merges a new record of the same request, following babeld's `record_resend`: newer seqno,
+    /// restarted expiry, full resends, shorter delay, and interfaces widened when they differ.
     pub(crate) fn refresh(&mut self, incoming: Self) {
         let now = incoming.recorded_at;
         if self.seqno < incoming.seqno {
@@ -261,12 +210,12 @@ impl<A: AddressExt> SeqnoRequest<A> {
         };
     }
 
-    /// Whether this request will be sent again: it is an originated request with resends left.
+    /// Whether resends are left.
     pub(crate) fn will_resend(&self) -> bool {
         self.resend.is_some_and(|resend| resend.remaining > 0)
     }
 
-    /// How long until the next resend, if one is still to come.
+    /// Time until the next resend, if any.
     pub(crate) fn next_resend_in(&self, now: Instant) -> Option<Duration> {
         self.resend
             .filter(|resend| resend.remaining > 0)
@@ -279,14 +228,8 @@ impl<A: AddressExt> SeqnoRequest<A> {
             })
     }
 
-    /// Takes the resend due at `now`, if there is one, and returns the interface it goes out on
-    /// (`None` for every interface) and its Hop Count.
-    ///
-    /// A resend is counted as soon as it is taken, whether or not it then fits the request queue,
-    /// as babeld counts one it fails to send. The delay before the next one doubles (Appendix B).
-    /// babeld measures every resend from when the request was recorded, so its resends come 2, 4
-    /// and 8 seconds after it; here each one is measured from the last, so they come 2, 6 and 14
-    /// seconds after it, which is Appendix B's timeout doubling between attempts.
+    /// Consumes the resend due at `now`, returning its interface (`None` for all) and Hop Count.
+    /// The delay doubles between resends, so they go out 2, 6 and 14 s after the first send.
     pub(crate) fn take_due_resend(
         &mut self,
         now: Instant,
@@ -318,10 +261,7 @@ impl<A: AddressExt> SeqnoRequest<A> {
     /// resends, seconds later, are the only way the request gets through again (3.8.1.2:
     /// "subsequent copies may be forwarded to a different neighbour").
     ///
-    /// A request that [will be resent](Self::will_resend) is redundant whatever its age, as in
-    /// babeld's `max > 0` branch: its own resends carry it. babeld takes every forwarded entry
-    /// down that branch too, though it never resends one; here only an originated request with
-    /// resends left does.
+    /// An entry that [will be resent](Self::will_resend) stays redundant past the window.
     pub(crate) fn makes_redundant(
         &self,
         now: Instant,
@@ -431,8 +371,6 @@ mod test {
         assert_eq!(resend_delay(Duration::from_millis(10)), MIN_RESEND_DELAY);
     }
 
-    /// Appendix B: "initially 2 seconds, doubled every time a request is resent, up to a maximum
-    /// of three times".
     #[test]
     fn an_originated_request_resends_with_a_doubling_delay_up_to_resend_max_times() {
         let mut request = originated(at(0), 10, "eth0", DELAY);
@@ -468,8 +406,6 @@ mod test {
         assert_eq!(request.take_due_resend(after_expiry), None);
     }
 
-    /// babeld's `record_resend`: the shorter delay is kept, the resends are restored to
-    /// `RESEND_MAX`, and the wait restarts from the new record.
     #[test]
     fn recording_again_keeps_the_shorter_delay_and_restores_the_resends() {
         let mut request = originated(at(0), 10, "eth0", DELAY);
@@ -509,8 +445,6 @@ mod test {
         assert_eq!(request.take_due_resend(at(2_000)), Some((None, HOPS)));
     }
 
-    /// A forwarded copy restores the resends too, as `record_resend` does for any record, and
-    /// leaves where and with what Hop Count they go out alone.
     #[test]
     fn a_forwarded_request_recorded_over_an_originated_one_keeps_its_resends() {
         let mut request = originated(at(0), 10, "eth0", DELAY);
@@ -526,8 +460,6 @@ mod test {
         );
     }
 
-    /// An originated copy over a forwarded one adds the resends, and widens the reply, which the
-    /// update satisfying an originated request is sent with anyway.
     #[test]
     fn an_originated_request_recorded_over_a_forwarded_one_adds_its_resends() {
         let mut request = forwarded(at(0), 10);
@@ -539,8 +471,6 @@ mod test {
         assert_eq!(request.reply_on, None, "the reply now goes everywhere");
     }
 
-    /// babeld's `request_redundant`: an entry that will be resent makes later requests redundant
-    /// whatever its age. A forwarded one only does within the window.
     #[test]
     fn only_a_request_that_will_be_resent_stays_redundant_past_the_window() {
         let window = Duration::from_secs(1);
@@ -557,7 +487,6 @@ mod test {
         assert!(!forwarded.makes_redundant(later, SeqNo(9), iface("eth1"), window));
     }
 
-    /// Once its resends are spent, an originated entry falls back to the window like any other.
     #[test]
     fn a_request_out_of_resends_is_only_redundant_within_the_window() {
         let window = Duration::from_secs(1);

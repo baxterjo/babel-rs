@@ -15,10 +15,6 @@ pub(crate) enum RequestKind<A: AddressExt> {
     Route(Option<RouteDestination<A>>),
     /// A Seqno Request ([4.6.11](https://datatracker.ietf.org/doc/html/rfc8966#name-seqno-request)),
     /// forwarded or originated.
-    ///
-    /// This is the only place seqno requests are written from. The pending seqno table keeps what
-    /// has to outlive the send (who is owed the reply, when to resend, what a later request or
-    /// update is checked against) and queues each resend here.
     Seqno {
         destination: RouteDestination<A>,
         router_id: RouterId,
@@ -27,7 +23,7 @@ pub(crate) enum RequestKind<A: AddressExt> {
     },
 }
 
-/// What tells two queued requests apart: the request less the fields a newer copy of it replaces.
+/// Queue key: a [`RequestKind`] without the fields a newer copy replaces.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub(crate) enum RequestKey<A: AddressExt> {
@@ -39,8 +35,7 @@ pub(crate) enum RequestKey<A: AddressExt> {
 }
 
 impl<A: AddressExt> RequestKind<A> {
-    /// The key of the request: a seqno request is one request per (prefix, plen, router-id),
-    /// whatever seqno and Hop Count it carries, as in the pending seqno table.
+    /// One seqno request per (prefix, plen, router-id), whatever its seqno and Hop Count.
     pub(crate) fn key(&self) -> RequestKey<A> {
         match *self {
             Self::Route(destination) => RequestKey::Route(destination),

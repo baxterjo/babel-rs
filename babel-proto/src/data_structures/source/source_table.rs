@@ -56,14 +56,8 @@ impl<A: AddressExt> SourceTable<'_, A> {
         self.inner.get_by_key(idx).map(|source| source.feasibility)
     }
 
-    /// The seqno a request originated for `idx` asks for: "the value contained in the source
-    /// table plus 1" (3.8.2.1).
-    ///
-    /// babeld asks for the source's seqno unchanged while the source's metric is infinite. Its
-    /// source table records a source as soon as it hears of it, with an infinite metric until the
-    /// source is advertised. This one records a source only once it is advertised, and never at
-    /// an infinite metric, so the same case here is a source it has no entry for, and the request
-    /// then asks for `heard`, the seqno this router last heard for the route, unchanged.
+    /// The seqno to request for `idx`: the source table's plus 1 (3.8.2.1), or `heard` unchanged if
+    /// there is no entry (babeld's infinite-metric source).
     pub(crate) fn requested_seqno(&self, idx: &SourceIndex<A>, heard: SeqNo) -> SeqNo {
         self.feasibility(idx)
             .map_or(heard, |feasibility| feasibility.seqno + 1)

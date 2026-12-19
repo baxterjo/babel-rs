@@ -329,7 +329,6 @@ where
         )
     }
 
-    /// The tables originating a seqno request touches, borrowed from this router.
     pub(crate) fn seqno_origin(&mut self) -> SeqnoOrigin<'_, 'storage, A> {
         SeqnoOrigin {
             sources: &self.source_table,
@@ -347,13 +346,8 @@ where
     ///
     /// Which route wins a destination is decided by [`DestinationGroup::choose`], over originated
     /// and learned routes alike. This method applies each decision and owns its consequences:
-    /// publishing the updates triggered as a result of route selection, and asking for a new
-    /// seqno when a learned route is lost with nothing feasible to replace it (3.8.2.1).
-    ///
-    /// Retractions (single and blanket), expiry, and a lost neighbour all reach the starvation
-    /// check here: each leaves the selected route at an infinite metric and makes selection due.
-    /// A route that goes unfeasible because its router-id changed is unselected by
-    /// `handle_update` before selection runs, so `handle_update` makes the check for it.
+    /// publishing the updates triggered as a result of route selection, and requesting a new
+    /// seqno when a learned route is lost with no feasible replacement (3.8.2.1).
     ///
     /// [`DestinationGroup::choose`]: crate::data_views::all_routes::DestinationGroup::choose
     fn select_routes(&mut self, now: Instant) {
@@ -383,9 +377,7 @@ where
                 (None, None) => false,
             };
 
-            // 3.8.2.1: "A node that has lost all feasible routes to a given destination but still
-            // has unexpired unfeasible routes to that destination MUST send a seqno request". A
-            // destination this router originated needs nobody's seqno.
+            // 3.8.2.1: starvation.
             if let (Some((AnyRouteIndex::Learned(lost), _)), None) = (previous, winner) {
                 let learned = || {
                     group.iter().filter_map(|route| match route {

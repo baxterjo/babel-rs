@@ -103,17 +103,8 @@ impl<'storage, A: AddressExt> RequestQueue<'storage, A> {
         owed
     }
 
-    /// Drops every seqno request for `destination` still waiting to go out that a route from
-    /// `router_id` at `seqno` answers.
-    ///
-    /// Called wherever the pending seqno table is satisfied, so a request answered before it was
-    /// written, forwarded or originated, is never sent. Answered means what it does there (see
-    /// [`SeqnoRequest::is_satisfied_by`]): a different router-id, or a seqno no smaller than asked
-    /// for. Which interface the answer went out on does not matter: this router now holds a route
-    /// that answers the request, so there is nothing left to ask anyone for.
-    ///
-    /// [`SeqnoRequest::is_satisfied_by`]:
-    ///     crate::data_structures::pending_seqno::pending_seqno_entry::SeqnoRequest::is_satisfied_by
+    /// Drops queued seqno requests for `destination` that a route from `router_id` at `seqno`
+    /// already answers, so they are never sent.
     pub(crate) fn drop_answered_seqno_requests(
         &mut self,
         destination: &RouteDestination<A>,
@@ -146,9 +137,7 @@ impl<'storage, A: AddressExt> RequestQueue<'storage, A> {
     fn insert(&mut self, request: OutgoingRequest<A>) -> bool {
         match self.inner.insert(request) {
             Ok(()) => true,
-            // The same request is already waiting to go out, and one copy answers both. The newer
-            // copy is the one sent: a seqno request may now ask for a newer seqno. The key is
-            // unchanged, so the table stays sorted.
+            // Already queued: keep the newer copy. Same key, so the table stays sorted.
             Err(InsertError::Duplicate(request)) => {
                 if let Some(existing) = self.inner.get_mut_by_key(&request.key()) {
                     *existing = request;
@@ -645,9 +634,6 @@ mod test {
         );
     }
 
-    /// A seqno request answered before it was written is never sent: a different router-id or a
-    /// seqno no smaller than asked for answers it, an older seqno from the same router-id does
-    /// not, and requests for other destinations and route requests are left alone.
     #[test]
     fn an_answered_seqno_request_is_dropped_before_it_is_sent() {
         let (interfaces, neighbours) = tables(false);

@@ -354,9 +354,7 @@ where
             self.route_selection_due = false;
         }
 
-        // Drop the seqno requests that have outlived their expiry, and queue the resends that are
-        // due. This runs after route selection, so a starvation request selection has just
-        // recorded is counted in the wake-up for its first resend.
+        // After selection, so a request it just recorded counts towards the wake-up.
         if let Some(remaining) = self.pending_seqno.poll_tick(
             now,
             &mut self.request_queue,

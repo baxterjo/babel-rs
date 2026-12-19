@@ -1,11 +1,4 @@
-//! Originating seqno requests: [Section 3.8.2.1](https://datatracker.ietf.org/doc/html/rfc8966#name-avoiding-starvation)
-//! (starvation) and
-//! [Section 3.8.2.2](https://datatracker.ietf.org/doc/html/rfc8966#name-dealing-with-unfeasible-updates)
-//! (unfeasible updates).
-//!
-//! Every request originated here goes out through the router's request queue. A starvation request
-//! sent to a neighbour is also recorded in the pending seqno table, which resends it until it is
-//! satisfied (3.2.7).
+//! Originating seqno requests: starvation (3.8.2.1) and unfeasible updates (3.8.2.2).
 
 use crate::data_structures::interface::InterfaceTable;
 use crate::data_structures::neighbour::{NeighbourIndex, NeighbourTable};
@@ -20,37 +13,25 @@ use crate::metric::Metric;
 use crate::output::TransmitDestination;
 use crate::utils::Instant;
 
-/// The worst metric a lost route may have had for its loss to be worth a seqno request.
-///
-/// babeld's `route_lost` only asks when the old metric was at most `INFINITY / 2`: "If the route
-/// was usable enough, try to get an alternate one. If it was not, we could be dealing with
-/// oscillations around the value of INFINITY."
+/// A lost route above this metric requests nothing (babeld: avoids oscillating around infinity).
 pub const STARVATION_REQUEST_METRIC_LIMIT: Metric = Metric::from_raw(Metric::INFINITY.raw() / 2);
 
-/// How far behind the source table an unfeasible update's seqno may be before it is put down to a
-/// source that lost its seqno, and no request is sent for it. babeld's `send_unfeasible_request`:
-/// "Probably a source that lost its seqno. Let it time-out."
+/// An unfeasible update further than this behind the source table requests nothing (babeld:
+/// "Probably a source that lost its seqno").
 pub const UNFEASIBLE_REQUEST_SEQNO_LAG_LIMIT: u16 = 100;
 
-/// How much better than the selected route an unfeasible update from another neighbour has to be
-/// before this router asks that neighbour for a new seqno (3.8.2.2's "preferable" update). babeld's
-/// `send_unfeasible_request`.
+/// How much better than the selected route an unfeasible update must be to request. babeld's.
 pub const UNFEASIBLE_REQUEST_METRIC_IMPROVEMENT: u16 = 512;
 
-/// A selected route that was just lost, as it was before it was lost.
+/// A selected route as it was before it was lost.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct LostRoute<A: AddressExt> {
-    /// The route's source: its destination and the router-id the request asks for.
     pub(crate) source: SourceIndex<A>,
-    /// The seqno the route was last heard with.
     pub(crate) seqno: SeqNo,
-    /// The route's metric before it was lost.
     pub(crate) metric: Metric,
 }
 
 impl<A: AddressExt> LostRoute<A> {
-    /// `route` as it stood before it was lost, whether by an infinite metric (retraction, expiry,
-    /// lost neighbour) or by going unfeasible.
     pub(crate) fn of(route: &Route<A>) -> Self {
         Self {
             source: *route.source(),
@@ -60,8 +41,7 @@ impl<A: AddressExt> LostRoute<A> {
     }
 }
 
-/// Whether an unfeasible update giving its route `metric` is preferable enough to the selected
-/// route, `selected` (`None` if there is none), to ask for a new seqno.
+/// Whether an unfeasible route at `metric` beats the selected route by enough to request.
 pub(crate) fn unfeasible_update_preferable(selected: Option<Metric>, metric: Metric) -> bool {
     selected.is_none_or(|selected| {
         u32::from(selected.raw())
@@ -69,10 +49,7 @@ pub(crate) fn unfeasible_update_preferable(selected: Option<Metric>, metric: Met
     })
 }
 
-/// The neighbour advertising the best of `routes` that is still usable, feasible or not.
-///
-/// As babeld's `find_best_route` with `feasible` unset, minus routes already retracted or expired:
-/// 3.8.2.1 only counts "unexpired unfeasible routes".
+/// The neighbour advertising the best finite route in `routes`, feasible or not.
 pub(crate) fn best_remaining<'r, A: AddressExt + 'r>(
     routes: impl Iterator<Item = &'r Route<A>>,
 ) -> Option<NeighbourIndex<A>> {
@@ -82,10 +59,7 @@ pub(crate) fn best_remaining<'r, A: AddressExt + 'r>(
         .map(|route| *route.neighbour())
 }
 
-/// The tables originating a seqno request touches.
-///
-/// Built from the router's fields one by one, so that route selection can originate a request
-/// while it still holds the route tables.
+/// The router tables a seqno request origination needs, borrowed separately from the route tables.
 pub(crate) struct SeqnoOrigin<'a, 'storage, A: AddressExt> {
     pub(crate) sources: &'a SourceTable<'storage, A>,
     pub(crate) pending: &'a mut PendingSeqnoRequestTable<'storage, A>,
@@ -96,24 +70,9 @@ pub(crate) struct SeqnoOrigin<'a, 'storage, A: AddressExt> {
 }
 
 impl<A: AddressExt> SeqnoOrigin<'_, '_, A> {
-    /// Asks for a new seqno for a destination whose selected route was just lost with no feasible
-    /// route to replace it (3.8.2.1). The caller has checked that there is none.
-    ///
-    /// As babeld's `route_lost`, nothing is asked for unless the lost route's metric was finite,
-    /// and at most [`STARVATION_REQUEST_METRIC_LIMIT`]. The request asks for the lost route's
-    /// router-id, at the seqno in the source table plus 1 (see [`SourceTable::requested_seqno`]).
-    ///
-    /// Where it goes follows babeld's `send_request_resend`:
-    ///
-    /// * With unfeasible routes left (`best_remaining`, see [`best_remaining`]), it is unicast to
-    ///   the neighbour advertising the best of them, which 3.8.2.1 requires ("MUST send the request
-    ///   to at least one of the next-hop neighbours that advertised these routes"), and recorded to
-    ///   be resent on that neighbour's interface until it is satisfied.
-    /// * With none, it is multicast on every interface, once (3.8.2.1: "it MAY still send a seqno
-    ///   request").
-    ///
-    /// A request the queue has no room for is not recorded, so nothing waits on a request that was
-    /// never sent. A request the pending table has no room for still goes out, once, unrecorded.
+    /// Requests a new seqno for a lost route with no feasible replacement (3.8.2.1), as babeld's
+    /// `route_lost`: unicast to `best_remaining` and recorded for resending, or multicast once on
+    /// every interface if there is none.
     pub(crate) fn after_loss(
         &mut self,
         now: Instant,
@@ -177,22 +136,15 @@ impl<A: AddressExt> SeqnoOrigin<'_, '_, A> {
         }
     }
 
-    /// Asks `neighbour` for a new seqno after it sent an unfeasible update for `source` at
-    /// `seqno` (3.8.2.2). The caller has decided the update is worth asking about.
-    ///
-    /// The request is unicast, and asks for the seqno in the source table plus 1. As in babeld's
-    /// `send_unfeasible_request`, nothing is asked when the update is more than
-    /// [`UNFEASIBLE_REQUEST_SEQNO_LAG_LIMIT`] behind the source table, and the request is not
-    /// recorded: the neighbour's next unfeasible update asks again, so there is nothing to resend.
-    /// For the same reason, a request the queue has no room for is dropped.
+    /// Unicasts a seqno request to `neighbour` for its unfeasible update (3.8.2.2). Not recorded,
+    /// as in babeld: the next unfeasible update asks again.
     pub(crate) fn for_unfeasible_update(
         &mut self,
         neighbour: NeighbourIndex<A>,
         source: &SourceIndex<A>,
         seqno: SeqNo,
     ) {
-        // An update for a source this router has no entry for is feasible, so this is always
-        // `Some`.
+        // Always `Some`: an update for an unknown source is feasible.
         let Some(feasibility) = self.sources.feasibility(source) else {
             return;
         };

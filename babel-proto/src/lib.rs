@@ -64,29 +64,9 @@ impl<T> MaybeDefmt for T {}
 /// * `N`: Maximum number of neighbours
 /// * `R`: Maximum number of routes
 /// * `S`: Maximum number of sources
-/// * `PS`: Maximum number of pending seqno requests. An entry is one (prefix, plen, router-id),
-///   held for 65 seconds after it was last recorded. Forwarded requests are recorded here, and so
-///   are the requests this router originates when it loses a destination with only unfeasible
-///   routes left (one per destination lost, resent until satisfied). A neighbour failing can lose
-///   every destination routed through it at once, so allow for about `R` of those on top of the
-///   forwarding load. A forwarded request that does not fit is not forwarded; an originated one
-///   that does not fit is still sent, once, and not resent.
+/// * `PS`: Maximum number of pending seqno requests, forwarded and originated.
 /// * `OR`: Maximum number of routes that will be advertised by this router.
-/// * `RQ`: Maximum number of outgoing requests waiting to be sent: route requests, and every seqno
-///   request, forwarded or originated (a forwarded request goes to one neighbour; a lost
-///   destination asks once per interface, or one neighbour, and each resend of that goes out on one
-///   interface; an unfeasible update asks the one neighbour that sent it). A seqno request that
-///   does not fit is dropped: a forwarded one is carried by its requester's own resends, a resend
-///   by the ones still to come, and an unfeasible update's by the next unfeasible update. A
-///   starvation request that does not fit is not recorded either, so nothing resends it. For the
-///   route requests, each interface asks for a full table dump when it is registered (`I`), and
-///   each selected route asks its neighbour for a refresh shortly before it expires (up to `R`). A
-///   selected route whose metric rises sharply also asks on every interface: one entry per
-///   interface, or one per neighbour on an interface that prefers unicast, so up to `I + N` per
-///   route, and a link cost jump on one neighbour does this for every route through it at once. The
-///   worst case is therefore about `I + R * (1 + I + N)`. Requests leave the queue at the next
-///   poll, so a smaller queue only loses requests in a burst: a rise request that does not fit is
-///   dropped, and a refresh that does not fit is asked for again on a later poll.
+/// * `RQ`: Maximum number of outgoing route and seqno requests waiting to be sent.
 pub struct BabelMemoryPool<
     A: AddressExt,
     const I: usize,
