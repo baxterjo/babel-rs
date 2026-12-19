@@ -19,6 +19,13 @@ pub const DEFAULT_ROUTE_EXPIRY_TIME: DurationMultiplier = DurationMultiplier::ne
 /// The RFC only says "shortly before" the route expires. 7/8 is babeld's `route_old`.
 pub const DEFAULT_ROUTE_REFRESH_POINT: DurationMultiplier = DurationMultiplier::new(7, 8);
 
+/// The Hop Count a seqno request this router originates carries.
+///
+/// [Section 3.8.2.1](https://datatracker.ietf.org/doc/html/rfc8966#name-avoiding-starvation): it
+/// "MAY be set to any value that is larger than the diameter of the network (64 is a suitable
+/// default value)". The RFC's suggestion is used; babeld uses 127.
+pub const DEFAULT_SEQNO_REQUEST_HOP_COUNT: u8 = 64;
+
 /// Config for the router.
 pub struct BabelRouterConfig {
     pub(crate) id: RouterId,
@@ -28,6 +35,7 @@ pub struct BabelRouterConfig {
     pub(crate) starting_seqno: SeqNo,
     pub(crate) route_expiry_multiplier: DurationMultiplier,
     pub(crate) route_refresh_point: DurationMultiplier,
+    pub(crate) seqno_request_hop_count: u8,
 }
 
 impl BabelRouterConfig {
@@ -44,6 +52,7 @@ impl BabelRouterConfig {
             update_interval: DEFAULT_UPDATE_INTERVAL,
             route_expiry_multiplier: DEFAULT_ROUTE_EXPIRY_TIME,
             route_refresh_point: DEFAULT_ROUTE_REFRESH_POINT,
+            seqno_request_hop_count: DEFAULT_SEQNO_REQUEST_HOP_COUNT,
         }
     }
 
@@ -84,6 +93,16 @@ impl BabelRouterConfig {
     /// A point of 1 or more never comes before expiry, which turns these requests off.
     pub fn set_route_refresh_point(&mut self, point: DurationMultiplier) {
         self.route_refresh_point = point;
+    }
+
+    /// Sets the Hop Count of the seqno requests this router originates. Default is
+    /// [`DEFAULT_SEQNO_REQUEST_HOP_COUNT`] (64).
+    ///
+    /// It only has to be larger than the diameter of the network: it is a last resort that makes
+    /// sure a request eventually vanishes. A Hop Count of 0 is not allowed on the wire (4.6.11),
+    /// so 0 is raised to 1.
+    pub fn set_seqno_request_hop_count(&mut self, hop_count: u8) {
+        self.seqno_request_hop_count = hop_count.max(1);
     }
 
     /// Sets the starting seqno of the router. Default is 0.

@@ -1,9 +1,12 @@
-use crate::data_structures::interface::{Interface, InterfaceHandle};
+use crate::data_structures::interface::{Interface, InterfaceHandle, InterfaceTable};
+use crate::data_structures::neighbour::NeighbourTable;
 use crate::data_structures::pending_seqno::pending_seqno_entry::{SeqnoRequest, SeqnoRequestIndex};
+use crate::data_structures::requests::{RequestKind, RequestQueue};
 use crate::data_types::RouterId;
 use crate::data_types::destination::RouteDestination;
 use crate::data_types::seqno::SeqNo;
 use crate::extension::address::AddressExt;
+use crate::output::TransmitDestination;
 use crate::packet::writer::ready::Ready;
 use crate::packet::writer::{PacketWriterError, PacketWriterStep};
 use crate::utils::destination::DestAddr;
@@ -48,8 +51,8 @@ where
             .is_some_and(|request| request.makes_redundant(now, seqno, iface, window))
     }
 
-    /// Records a forwarded request, refreshing the entry already held for the same (prefix,
-    /// plen, router-id) if there is one.
+    /// Records a forwarded or originated request, refreshing the entry already held for the same
+    /// (prefix, plen, router-id) if there is one (see [`SeqnoRequest::refresh`]).
     pub(crate) fn record(
         &mut self,
         now: Instant,
@@ -117,16 +120,55 @@ where
         })
     }
 
-    /// Drops every request that has outlived its expiry, and returns how long until the next one
-    /// does.
-    pub(crate) fn poll_tick(&mut self, now: Instant) -> Option<Duration> {
+    /// Drops every request that has outlived its expiry, queues every resend that is due, and
+    /// returns how long until the next expiry or resend.
+    ///
+    /// Resends go through `request_queue` rather than being written from here: as babeld's
+    /// `do_resend` does, a resend is multicast on the interface the request was recorded on (one
+    /// unicast copy per neighbour if it prefers unicast), or on every interface, and the request
+    /// queue already fans a request out that way. This table only writes forwarded requests (see
+    /// [`Self::poll_for_requests`]), so no request is sent from both places.
+    pub(crate) fn poll_tick(
+        &mut self,
+        now: Instant,
+        request_queue: &mut RequestQueue<A>,
+        interfaces: &InterfaceTable<A>,
+        neighbours: &NeighbourTable<A>,
+    ) -> Option<Duration> {
         let mut next_poll: Option<Duration> = None;
-        self.inner.retain(|request| {
+        self.inner.retain_mut(|request| {
             let Some(remaining) = request.expiry().time_remaining(now) else {
                 b_debug!("Seqno request expired - {:?}", request.key());
                 return false;
             };
-            next_poll = Some(next_poll.map_or(remaining, |cur| cur.min(remaining)));
+
+            if let Some((on, hop_count)) = request.take_due_resend(now) {
+                b_debug!("Resending seqno request - {:?}", request.key());
+                let kind = RequestKind::Seqno {
+                    destination: *request.destination(),
+                    router_id: *request.router_id(),
+                    seqno: *request.seqno(),
+                    hop_count,
+                };
+                // Best effort, as babeld's resends are: the resend is counted either way, and the
+                // ones still to come carry the request if this copy is lost.
+                match on {
+                    Some(iface) => {
+                        let _ = request_queue.queue(
+                            interfaces,
+                            neighbours,
+                            TransmitDestination::Multicast(iface),
+                            kind,
+                        );
+                    }
+                    None => request_queue.queue_on_all_interfaces(interfaces, neighbours, kind),
+                }
+            }
+
+            let next = request
+                .next_resend_in(now)
+                .map_or(remaining, |resend| resend.min(remaining));
+            next_poll = Some(next_poll.map_or(next, |cur| cur.min(next)));
             true
         });
         next_poll

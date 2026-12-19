@@ -56,6 +56,13 @@ pub struct Route<A: AddressExt> {
     /// The smoothed metric for hysteresis
     smoothed_metric: Metric,
 
+    /// The computed metric as it last stood while finite, or infinity if it never was.
+    ///
+    /// A retraction, expiry, or lost neighbour drives the computed metric to infinity before route
+    /// selection sees the route was lost, and what to do about losing it (3.8.2.1) depends on how
+    /// good the route was before that: babeld's `oldmetric` in `route_lost`.
+    last_finite_metric: Metric,
+
     /// The instant the last smoothed metric was calculated.
     pub(crate) smoothed_metric_time: Instant,
 
@@ -116,6 +123,7 @@ impl<A: AddressExt> Route<A> {
             advertised_metric,
             computed_metric,
             smoothed_metric: computed_metric,
+            last_finite_metric: computed_metric,
             smoothed_metric_time: now,
             next_hop,
             selected,
@@ -160,6 +168,13 @@ impl<A: AddressExt> Route<A> {
         &self.smoothed_metric
     }
 
+    /// The computed metric as it last stood while finite, or infinity if it never was. It survives
+    /// a retraction, an expiry, or the loss of the neighbour, so it is what the route was worth
+    /// before it was lost.
+    pub(crate) fn last_finite_metric(&self) -> &Metric {
+        &self.last_finite_metric
+    }
+
     /// Sets the advertised metric for this route.
     ///
     /// It is expected that compute metric will be called AFTER all metric mutations are complete
@@ -199,6 +214,9 @@ impl<A: AddressExt> Route<A> {
             .cost_calc
             .metric(self.advertised_metric, link_cost);
         self.computed_metric = computed_metric;
+        if computed_metric.is_finite() {
+            self.last_finite_metric = computed_metric;
+        }
 
         // Update smoothed metric
         let step_dur = now - self.smoothed_metric_time;

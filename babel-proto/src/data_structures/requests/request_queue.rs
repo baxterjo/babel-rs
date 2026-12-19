@@ -108,8 +108,15 @@ impl<'storage, A: AddressExt> RequestQueue<'storage, A> {
     fn insert(&mut self, request: OutgoingRequest<A>) -> bool {
         match self.inner.insert(request) {
             Ok(()) => true,
-            // The same request is already waiting to go out, and one copy answers both.
-            Err(InsertError::Duplicate(_)) => true,
+            // The same request is already waiting to go out, and one copy answers both. The newer
+            // copy is the one sent: a seqno request may now ask for a newer seqno. The key is
+            // unchanged, so the table stays sorted.
+            Err(InsertError::Duplicate(request)) => {
+                if let Some(existing) = self.inner.get_mut_by_key(&request.key()) {
+                    *existing = request;
+                }
+                true
+            }
             Err(InsertError::Full(request)) => {
                 b_debug!("Request queue is full, dropping {:?}", request.key());
                 false
@@ -179,6 +186,36 @@ impl<'storage, A: AddressExt> RequestQueue<'storage, A> {
 
                     writer = writer
                         .write_route_request(ae.into(), plen, prefix)?
+                        .finish_tlv()?;
+                }
+                RequestKind::Seqno {
+                    destination,
+                    router_id,
+                    seqno,
+                    hop_count,
+                } => {
+                    let (ae, prefix) = destination.request_prefix();
+
+                    b_debug!(
+                        "[SEND] SeqnoRequest - iface: {:?}, dest: {:?} - destination: {:?}, \
+                         seqno: {:?}, hop_count: {}, router_id: {:?}",
+                        interface.key(),
+                        active_dest,
+                        destination,
+                        seqno,
+                        hop_count,
+                        router_id
+                    );
+
+                    writer = writer
+                        .write_seqno_request(
+                            ae.into(),
+                            *destination.prefix_len(),
+                            seqno,
+                            hop_count,
+                            router_id,
+                            prefix,
+                        )?
                         .finish_tlv()?;
                 }
             }

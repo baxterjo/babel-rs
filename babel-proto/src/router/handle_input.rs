@@ -21,6 +21,7 @@ use crate::packet::tlv::{
     HelloSlice, IhuSlice, RouteRequestSlice, SeqnoRequestSlice, Tlv, UpdateSlice,
 };
 use crate::router::BabelRouter;
+use crate::router::seqno_requests::{LostRoute, best_remaining, unfeasible_update_preferable};
 use crate::utils::{Duration, Instant, InternallyKeyed, Timer};
 
 impl<'storage, A, P> BabelRouter<'storage, P, A>
@@ -442,6 +443,19 @@ where
         // `RouteTable::update_metrics_for_neighbour`.
         let mut metric_rise_request = false;
 
+        // The seqno request this update calls for (3.8.2.1, 3.8.2.2), decided while the route is
+        // borrowed and sent once it is not.
+        let mut seqno_request: Option<SeqnoRequestCause<A>> = None;
+
+        // Whether the route this update describes answers a seqno request still waiting:
+        // babeld's `unsatisfied_request`, which lets a smaller metric rise ask for a route.
+        let unsatisfied = self.pending_seqno.would_satisfy(
+            now,
+            &resolved_update.destination,
+            resolved_update.router_id,
+            resolved_update.slice.seqno(),
+        );
+
         // Aquire the route
         match self.route_table.inner.get_mut_by_key(&RouteIndex {
             destination: resolved_update.destination,
@@ -457,8 +471,13 @@ where
                 // ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
                 // if the update is unfeasible, it **MAY** be ignored
                 // ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+                // It is kept, as babeld keeps it, so that the route is there to fail over to once
+                // the seqno request below makes it feasible.
                 if !feasible {
-                    // TODO: Local setting?
+                    // 3.8.2.2: an unfeasible update "from a currently unselected neighbour that is
+                    // preferable to the currently selected route [...] SHOULD send a unicast seqno
+                    // request to the neighbour that advertised the preferable update."
+                    seqno_request = Some(SeqnoRequestCause::Unfeasible { selected: false });
                 }
 
                 // ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -509,13 +528,15 @@ where
                     && !feasible
                     && route.source().router_id == resolved_update.router_id
                 {
-                    // TODO: Local setting?
+                    // 3.8.2.2: "a node SHOULD send a unicast seqno request when it receives an
+                    // unfeasible update for a route that is currently selected."
+                    seqno_request = Some(SeqnoRequestCause::Unfeasible { selected: true });
 
                     // The route keeps its old metric, so the end-of-packet recompute never sees
                     // this rise. babeld does not ignore the update: it keeps the route selected at
                     // the new metric and looks for an alternative if that rose far enough.
                     metric_rise_request =
-                        metric_rise_requests_route(old_metric, computed_metric, false);
+                        metric_rise_requests_route(old_metric, computed_metric, false, unsatisfied);
                 } else {
                     // ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
                     // otherwise, the entry's sequence number, advertised metric, metric, and
@@ -588,6 +609,33 @@ where
                         route.selected = false;
                     }
 
+                    if was_selected && !feasible {
+                        // The same router-id with an unfeasible update took the branch above, so
+                        // the router-id changed: the destination has lost its selected route.
+                        // babeld's `lost = 1` → `route_lost(oldsrc, oldmetric)`. Selection will
+                        // not see the loss, as the route is no longer selected when it runs, so the
+                        // old source and metric are captured here, before they are overwritten.
+                        seqno_request = Some(SeqnoRequestCause::Lost(LostRoute {
+                            source: *route.source(),
+                            seqno: route.seqno,
+                            metric: old_metric,
+                        }));
+                    } else if !feasible {
+                        // The same 3.8.2.2 case as for a new entry: an unselected route that may be
+                        // preferable to the selected one.
+                        seqno_request = Some(SeqnoRequestCause::Unfeasible { selected: false });
+                    } else if was_selected && route.source().router_id == resolved_update.router_id
+                    {
+                        // A feasible same-source rise is left to the end-of-packet recompute, which
+                        // cannot tell that this update answers a seqno request: by then
+                        // `satisfy_pending_seqno` below has cleared it. babeld checks before it
+                        // satisfies the request, so the check for that case is made here. A rise
+                        // the recompute also catches queues the same request, which is only queued
+                        // once.
+                        metric_rise_request = unsatisfied
+                            && metric_rise_requests_route(old_metric, computed_metric, false, true);
+                    }
+
                     if route.source().router_id != resolved_update.router_id {
                         // ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
                         // If the update caused the router-id of the entry to change, an update
@@ -613,8 +661,12 @@ where
                         // was unselected above, and babeld sends no Route Request for a route it
                         // lost that way.
                         if was_selected && feasible {
-                            metric_rise_request =
-                                metric_rise_requests_route(old_metric, computed_metric, true);
+                            metric_rise_request = metric_rise_requests_route(
+                                old_metric,
+                                computed_metric,
+                                true,
+                                unsatisfied,
+                            );
                         }
                     }
 
@@ -634,6 +686,42 @@ where
         }
 
         let neighbour_key = neighbour.key();
+
+        match seqno_request {
+            Some(SeqnoRequestCause::Unfeasible { selected }) => {
+                // An unfeasible update for the selected route is always asked about. One for
+                // another route only when it beats the selected route by enough: babeld's
+                // `send_unfeasible_request`. babeld never asks about the selected route itself: it
+                // compares the route against its own, just-updated metric, and forces the request
+                // only for a `route_old` route, whose age the update has just reset. 3.8.2.2 says
+                // SHOULD, and that is followed here.
+                let selected_metric = AllRoutes::new(&self.originated_routes, &self.route_table)
+                    .get_selected(&resolved_update.destination)
+                    .map(|route| route.metric());
+                if selected || unfeasible_update_preferable(selected_metric, computed_metric) {
+                    self.seqno_origin().for_unfeasible_update(
+                        neighbour_key,
+                        &source,
+                        resolved_update.slice.seqno(),
+                    );
+                }
+            }
+            Some(SeqnoRequestCause::Lost(lost)) => {
+                // babeld's `route_lost`: a feasible route left over takes the destination when
+                // selection runs, and nothing is asked for.
+                let replaced = AllRoutes::new(&self.originated_routes, &self.route_table)
+                    .iter_destination(&resolved_update.destination)
+                    .any(|route| route.is_eligible(&self.source_table));
+                if !replaced {
+                    let best =
+                        best_remaining(self.route_table.inner.iter_run(|route| {
+                            route.destination().cmp(&resolved_update.destination)
+                        }));
+                    self.seqno_origin().after_loss(now, lost, best);
+                }
+            }
+            None => {}
+        }
 
         self.satisfy_pending_seqno(
             now,
@@ -792,7 +880,10 @@ where
         // ignored, rather than chased.
         let ahead = (requested_seqno - advertised.seqno).0 as i16;
         if ahead > HOPELESSLY_OUT_OF_DATE {
-            b_debug!("Seqno request {ahead} ahead of the route - ignored as out of date");
+            b_debug!(
+                "Seqno request {} ahead of the route - ignored as out of date",
+                ahead
+            );
             return Ok(());
         }
 
@@ -919,6 +1010,15 @@ where
 /// How far ahead of the route a requested seqno may be before the request is ignored as stale.
 /// babeld's limit.
 const HOPELESSLY_OUT_OF_DATE: i16 = 100;
+
+/// Why an update makes this router originate a seqno request.
+enum SeqnoRequestCause<A: AddressExt> {
+    /// 3.8.2.2: the update was unfeasible. `selected` is whether it was for the selected route.
+    Unfeasible { selected: bool },
+    /// 3.8.2.1: the update changed the selected route's router-id and made it unfeasible, losing
+    /// the destination.
+    Lost(LostRoute<A>),
+}
 
 /// Decides whether an IHU was meant for this node.
 ///
@@ -6840,11 +6940,14 @@ mod test {
                 alloc::vec![SentRequest::to_next_hop(iface, NEWER_SEQNO, HOPS - 1)],
             );
 
+            // The neighbours here go quiet along the way, which loses the route and has this router
+            // originate a starvation request of its own (at the route's seqno). Only copies of the
+            // forwarded request matter.
             for secs in [2, 6, 14, 30] {
-                assert_eq!(
-                    sent_requests(&mut r, Instant::from_secs(secs), iface),
-                    alloc::vec![],
-                    "not resent at {secs}s"
+                let sent = sent_requests(&mut r, Instant::from_secs(secs), iface);
+                assert!(
+                    sent.iter().all(|req| req.seqno != SeqNo(NEWER_SEQNO)),
+                    "not resent at {secs}s: {sent:?}"
                 );
             }
 
@@ -7461,7 +7564,17 @@ mod test {
         fn queued_keys(
             r: &BabelRouter<'static>,
         ) -> Vec<(TransmitDestination<NoExtension>, RequestKind<NoExtension>)> {
-            queued(r).iter().map(|req| req.key()).collect()
+            queued(r).iter().map(|req| (req.target, req.kind)).collect()
+        }
+
+        /// [`queued_keys`], less the seqno requests.
+        fn route_requests(
+            r: &BabelRouter<'static>,
+        ) -> Vec<(TransmitDestination<NoExtension>, RequestKind<NoExtension>)> {
+            queued_keys(r)
+                .into_iter()
+                .filter(|(_, kind)| matches!(kind, RequestKind::Route(_)))
+                .collect()
         }
 
         fn refresh_of(
@@ -7590,7 +7703,8 @@ mod test {
             );
 
             tick(&mut r, t0 + refresh_point() + Duration::from_millis(10));
-            assert!(queued(&r).is_empty());
+            // Losing the only route asks for a new seqno (3.8.2.1), which is not a refresh.
+            assert!(route_requests(&r).is_empty());
         }
 
         fn router_with_refresh_point(point: DurationMultiplier) -> BabelRouter<'static> {
@@ -7790,7 +7904,8 @@ mod test {
                 PREFIX_A,
                 PLEN
             ));
-            assert_eq!(queued_keys(&r), on_both_interfaces(iface_1, iface_2));
+            // The unfeasible update also asks its neighbour for a new seqno (3.8.2.2).
+            assert_eq!(route_requests(&r), on_both_interfaces(iface_1, iface_2));
         }
 
         #[test]
@@ -7808,7 +7923,8 @@ mod test {
                 SETTLED_METRIC + ROUTE_REQUEST_SAME_SOURCE_METRIC_INCREASE - 1,
             );
 
-            assert!(queued(&r).is_empty());
+            // Only the seqno request for the unfeasible update (3.8.2.2) is owed.
+            assert!(route_requests(&r).is_empty());
         }
 
         // Interaction with the rest of the router.
@@ -7926,6 +8042,1173 @@ mod test {
             );
 
             assert!(queued(&r).is_empty());
+        }
+    }
+
+    //   ___  ___ ___ ___ ___ _  _   _ _____ ___ _  _  ___
+    //  / _ \| _ \_ _/ __|_ _| \| | /_\_   _|_ _| \| |/ __|
+    // | (_) |   /| | (_ || || .` |/ _ \| |  | || .` | (_ |
+    //  \___/|_|_\___\___|___|_|\_/_/ \_\_| |___|_|\_|\___|
+    //
+    //  ___ ___ ___  _  _  ___    ___ ___ ___  _   _ ___ ___ _____ ___
+    // / __| __/ _ \| \| |/ _ \  | _ \ __/ _ \| | | | __/ __|_   _/ __|
+    // \__ \ _| (_) | .` | (_) | |   / _| (_) | |_| | _|\__ \ | | \__ \
+    // |___/___\__\_\_|\_|\___/  |_|_\___\__\_\\___/|___|___/ |_| |___/
+
+    /// Seqno requests this router originates: 3.8.2.1 (starvation), 3.8.2.2 (unfeasible updates),
+    /// and the resending 3.2.7 describes. Every request is checked as it goes out on the wire.
+    mod originating_seqno_requests {
+        use super::*;
+        use crate::data_structures::pending_seqno::pending_seqno_entry::{
+            INITIAL_RESEND_DELAY, REQUEST_TIMEOUT,
+        };
+        use crate::data_structures::pending_seqno::pending_seqno_table::PendingSeqnoRequestTable;
+        use crate::data_structures::requests::RequestQueue;
+        use crate::data_structures::route::route_table::ROUTE_REQUEST_METRIC_INCREASE;
+        use crate::output::{Output, TransmitDestination};
+        use crate::packet::packet_slice::PacketSlice;
+        use crate::packet::tlv::Tlv;
+        use crate::router::config::DEFAULT_SEQNO_REQUEST_HOP_COUNT;
+        use crate::router::seqno_requests::{
+            STARVATION_REQUEST_METRIC_LIMIT, UNFEASIBLE_REQUEST_METRIC_IMPROVEMENT,
+            UNFEASIBLE_REQUEST_SEQNO_LAG_LIMIT,
+        };
+
+        /// Hello, IHU and update interval long enough that nothing lapses unless a test means it
+        /// to.
+        const LONG_INTERVAL_CENTIS: u16 = 60000;
+
+        /// The seqno the routes below are advertised at, and so the one in the source table once
+        /// this router has advertised the destination onwards.
+        const SEQNO: u16 = 10;
+
+        /// What a starvation or unfeasible-update request asks for once the source table holds
+        /// [`SEQNO`]: "the value contained in the source table plus 1".
+        const REQUESTED: u16 = SEQNO + 1;
+
+        /// The metric the selected route is advertised at.
+        const GOOD_METRIC: u16 = 100;
+
+        /// A metric bad enough that, at [`SEQNO`], an update carrying it is unfeasible once the
+        /// destination has been advertised at [`GOOD_METRIC`], and not preferable to it.
+        const BAD_METRIC: u16 = 1000;
+
+        fn long_lived_neighbour(
+            r: &mut BabelRouter<'static>,
+            now: Instant,
+            iface: InterfaceHandle,
+            addr: Ipv6Addr,
+        ) {
+            for seqno in 0..2 {
+                let pkt = PacketBuilder::new()
+                    .hello(seqno, LONG_INTERVAL_CENTIS)
+                    .build();
+                r.handle_input(
+                    now,
+                    receive(iface, addr, ReceiveDestination::Multicast, &pkt),
+                )
+                .expect("hello should be handled");
+            }
+            let pkt = PacketBuilder::new()
+                .ihu(LINK_COST, LONG_INTERVAL_CENTIS, NODE_ADDR)
+                .build();
+            r.handle_input(
+                now,
+                receive(iface, addr, ReceiveDestination::Multicast, &pkt),
+            )
+            .expect("ihu should be handled");
+        }
+
+        /// A second interface with nobody on it, then `iface_1` with two long-lived neighbours,
+        /// and nothing owed. The second interface shows where a multicast request goes.
+        fn setup(r: &mut BabelRouter<'static>, now: Instant) -> (InterfaceHandle, InterfaceHandle) {
+            // Registered first: once the neighbours exist, the drain poll would go to their IHUs
+            // and leave this interface's wildcard request queued.
+            let iface_2 = drained_iface(r, now, "iface_2");
+            let iface_1 = drained_iface(r, now, "iface_1");
+            for addr in [NEIGHBOUR_1_ADDR, NEIGHBOUR_2_ADDR] {
+                long_lived_neighbour(r, now, iface_1, addr);
+            }
+            drain(r, now);
+            (iface_1, iface_2)
+        }
+
+        /// Sends `PREFIX_A/64` from `from` under `origin` at `seqno` and `metric`, on an update
+        /// interval that outlasts the test.
+        #[allow(
+            clippy::too_many_arguments,
+            reason = "one argument per field of the update"
+        )]
+        fn advertise(
+            r: &mut BabelRouter<'static>,
+            now: Instant,
+            iface: InterfaceHandle,
+            from: Ipv6Addr,
+            origin: [u8; 8],
+            seqno: u16,
+            metric: u16,
+        ) {
+            send_updates(
+                r,
+                now,
+                iface,
+                from,
+                origin,
+                &[UpdateTlv::v6(PLEN, &PREFIX_A_WIRE, metric)
+                    .seqno(seqno)
+                    .interval(LONG_INTERVAL_CENTIS)],
+            );
+        }
+
+        fn retract(
+            r: &mut BabelRouter<'static>,
+            now: Instant,
+            iface: InterfaceHandle,
+            from: Ipv6Addr,
+        ) {
+            send_updates(
+                r,
+                now,
+                iface,
+                from,
+                ORIGIN_1,
+                &[UpdateTlv::retraction_of(PLEN, &PREFIX_A_WIRE)],
+            );
+        }
+
+        /// What the source table holds for `PREFIX_A/64` under `origin`.
+        fn source_seqno(r: &BabelRouter<'static>, origin: [u8; 8]) -> Option<SeqNo> {
+            r.source_table
+                .feasibility(&SourceIndex {
+                    router_id: RouterId::from(&origin),
+                    destination: dest(PREFIX_A, PLEN),
+                })
+                .map(|feasibility| feasibility.seqno)
+        }
+
+        /// A request as the router put it on the wire, and where it sent it.
+        #[derive(Debug, PartialEq, Eq)]
+        enum Sent {
+            Seqno {
+                to: TransmitDestination<NoExtension>,
+                plen: u8,
+                prefix: Vec<u8>,
+                router_id: RouterId,
+                seqno: SeqNo,
+                hop_count: u8,
+            },
+            Route {
+                to: TransmitDestination<NoExtension>,
+                plen: u8,
+                prefix: Vec<u8>,
+            },
+        }
+
+        /// A seqno request for `PREFIX_A/64` under `origin` at `seqno`, carrying the default Hop
+        /// Count.
+        fn seqno_request(
+            to: TransmitDestination<NoExtension>,
+            origin: [u8; 8],
+            seqno: u16,
+        ) -> Sent {
+            Sent::Seqno {
+                to,
+                plen: PLEN,
+                prefix: PREFIX_A_WIRE.to_vec(),
+                router_id: RouterId::from(&origin),
+                seqno: SeqNo(seqno),
+                hop_count: DEFAULT_SEQNO_REQUEST_HOP_COUNT,
+            }
+        }
+
+        fn route_request(to: TransmitDestination<NoExtension>) -> Sent {
+            Sent::Route {
+                to,
+                plen: PLEN,
+                prefix: PREFIX_A_WIRE.to_vec(),
+            }
+        }
+
+        fn unicast(iface: InterfaceHandle, addr: Ipv6Addr) -> TransmitDestination<NoExtension> {
+            TransmitDestination::Unicast(nbr_idx(iface, addr))
+        }
+
+        /// Every request the router puts on the wire at `now`, polling until it asks to be woken.
+        /// Everything else it sends is dropped, which also records in the source table the
+        /// destinations it advertises along the way.
+        fn sent(r: &mut BabelRouter<'static>, now: Instant) -> Vec<Sent> {
+            let mut out = Vec::new();
+            while let Output::Transmit(transmit) = r.poll_output(now).expect("poll should succeed")
+            {
+                let packet = PacketSlice::from_slice(&transmit.contents).expect("packet parses");
+                for tlv in packet.body_reader() {
+                    match tlv {
+                        Tlv::SeqnoRequest(req) => {
+                            let ae = AddressEncoding::<NoExtension>::try_from(req.ae())
+                                .expect("the router writes encodings it can read");
+                            out.push(Sent::Seqno {
+                                to: transmit.destination,
+                                plen: req.plen(),
+                                prefix: req
+                                    .prefix(ae.implied_prefix_octets())
+                                    .expect("prefix fits")
+                                    .to_vec(),
+                                router_id: RouterId::from(req.router_id()),
+                                seqno: req.seqno(),
+                                hop_count: req.hop_count(),
+                            });
+                        }
+                        Tlv::RouteRequest(req) => {
+                            let ae = AddressEncoding::<NoExtension>::try_from(req.ae())
+                                .expect("the router writes encodings it can read");
+                            out.push(Sent::Route {
+                                to: transmit.destination,
+                                plen: req.plen(),
+                                prefix: req
+                                    .prefix(ae.implied_prefix_octets())
+                                    .expect("prefix fits")
+                                    .to_vec(),
+                            });
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            out
+        }
+
+        /// [`sent`], for the seqno requests alone.
+        fn sent_seqno(r: &mut BabelRouter<'static>, now: Instant) -> Vec<Sent> {
+            sent(r, now)
+                .into_iter()
+                .filter(|sent| matches!(sent, Sent::Seqno { .. }))
+                .collect()
+        }
+
+        /// Polls out everything owed at `now`, and checks no request was among it.
+        fn drain(r: &mut BabelRouter<'static>, now: Instant) {
+            assert_eq!(sent(r, now), [], "nothing should have been asked for yet");
+        }
+
+        /// The selected route `(PREFIX_A, NEIGHBOUR_1)` at [`GOOD_METRIC`], advertised onwards so
+        /// the source table holds [`SEQNO`], and an unfeasible route from `NEIGHBOUR_2` to fall
+        /// back on. Nothing is owed.
+        fn selected_with_unfeasible_fallback(
+            r: &mut BabelRouter<'static>,
+            now: Instant,
+        ) -> (InterfaceHandle, InterfaceHandle) {
+            let ifaces @ (iface, _) = setup(r, now);
+            advertise(
+                r,
+                now,
+                iface,
+                NEIGHBOUR_1_ADDR,
+                ORIGIN_1,
+                SEQNO,
+                GOOD_METRIC,
+            );
+            drain(r, now);
+            assert_eq!(source_seqno(r, ORIGIN_1), Some(SeqNo(SEQNO)));
+
+            advertise(r, now, iface, NEIGHBOUR_2_ADDR, ORIGIN_1, SEQNO, BAD_METRIC);
+            let fallback = route_for(r, iface, NEIGHBOUR_2_ADDR, PREFIX_A, PLEN)
+                .expect("the unfeasible route is kept")
+                .key();
+            assert!(
+                !is_eligible_in_table(r, &fallback),
+                "the fallback has to be unfeasible for these tests to mean anything"
+            );
+            assert!(is_selected(r, iface, NEIGHBOUR_1_ADDR, PREFIX_A, PLEN));
+            drain(r, now);
+            (iface, ifaces.1)
+        }
+
+        // 3.8.2.1: starvation, with unfeasible routes left.
+
+        /// The selected route is lost with only an unfeasible one left, so the router MUST ask:
+        /// unicast to the neighbour advertising what is left, for the lost route's router-id, at
+        /// the source table's seqno plus 1.
+        #[test]
+        fn a_retracted_route_with_only_unfeasible_routes_left_asks_the_one_left() {
+            let mut r = router("node_1");
+            let t0 = Instant::from_secs(0);
+            let (iface, _) = selected_with_unfeasible_fallback(&mut r, t0);
+
+            retract(&mut r, t0, iface, NEIGHBOUR_1_ADDR);
+
+            assert_eq!(
+                sent_seqno(&mut r, t0),
+                [seqno_request(
+                    unicast(iface, NEIGHBOUR_2_ADDR),
+                    ORIGIN_1,
+                    REQUESTED
+                )]
+            );
+        }
+
+        #[test]
+        fn a_blanket_retraction_with_only_unfeasible_routes_left_asks_the_one_left() {
+            let mut r = router("node_1");
+            let t0 = Instant::from_secs(0);
+            let (iface, _) = selected_with_unfeasible_fallback(&mut r, t0);
+
+            send_updates(
+                &mut r,
+                t0,
+                iface,
+                NEIGHBOUR_1_ADDR,
+                ORIGIN_1,
+                &[UpdateTlv::blanket_retraction()],
+            );
+
+            assert_eq!(
+                sent_seqno(&mut r, t0),
+                [seqno_request(
+                    unicast(iface, NEIGHBOUR_2_ADDR),
+                    ORIGIN_1,
+                    REQUESTED
+                )]
+            );
+        }
+
+        #[test]
+        fn an_expired_route_with_only_unfeasible_routes_left_asks_the_one_left() {
+            let mut r = router("node_1");
+            let t0 = Instant::from_secs(0);
+            let (iface, _) = setup(&mut r, t0);
+            // Short-lived, unlike the fallback.
+            send_updates(
+                &mut r,
+                t0,
+                iface,
+                NEIGHBOUR_1_ADDR,
+                ORIGIN_1,
+                &[UpdateTlv::v6(PLEN, &PREFIX_A_WIRE, GOOD_METRIC).seqno(SEQNO)],
+            );
+            drain(&mut r, t0);
+            advertise(
+                &mut r,
+                t0,
+                iface,
+                NEIGHBOUR_2_ADDR,
+                ORIGIN_1,
+                SEQNO,
+                BAD_METRIC,
+            );
+            drain(&mut r, t0);
+
+            let expired = t0 + expected_expiry(UPDATE_INTERVAL_CENTIS);
+            let seqno_requests = sent_seqno(&mut r, expired);
+
+            assert_eq!(
+                seqno_requests,
+                [seqno_request(
+                    unicast(iface, NEIGHBOUR_2_ADDR),
+                    ORIGIN_1,
+                    REQUESTED
+                )]
+            );
+        }
+
+        #[test]
+        fn a_lost_neighbour_with_only_unfeasible_routes_left_asks_the_one_left() {
+            let mut r = router("node_1");
+            let t0 = Instant::from_secs(0);
+            let iface_2 = drained_iface(&mut r, t0, "iface_2");
+            let iface = drained_iface(&mut r, t0, "iface_1");
+            // Neighbour 1 is on a one second Hello interval, and goes quiet.
+            established_neighbour(&mut r, t0, iface, NEIGHBOUR_1_ADDR);
+            long_lived_neighbour(&mut r, t0, iface, NEIGHBOUR_2_ADDR);
+            drain(&mut r, t0);
+            advertise(
+                &mut r,
+                t0,
+                iface,
+                NEIGHBOUR_1_ADDR,
+                ORIGIN_1,
+                SEQNO,
+                GOOD_METRIC,
+            );
+            drain(&mut r, t0);
+            advertise(
+                &mut r,
+                t0,
+                iface,
+                NEIGHBOUR_2_ADDR,
+                ORIGIN_1,
+                SEQNO,
+                BAD_METRIC,
+            );
+            drain(&mut r, t0);
+
+            let mut seqno_requests = Vec::new();
+            for step in 1..=40 {
+                seqno_requests.extend(sent_seqno(&mut r, t0 + Duration::from_millis(250 * step)));
+            }
+
+            assert!(
+                route_for(&mut r, iface, NEIGHBOUR_1_ADDR, PREFIX_A, PLEN)
+                    .is_some_and(|route| !route.computed_metric().is_finite()),
+                "neighbour 1 should have been lost"
+            );
+            assert_eq!(
+                seqno_requests.first(),
+                Some(&seqno_request(
+                    unicast(iface, NEIGHBOUR_2_ADDR),
+                    ORIGIN_1,
+                    REQUESTED
+                )),
+                "{seqno_requests:?}"
+            );
+            assert!(
+                !seqno_requests
+                    .iter()
+                    .any(|sent| matches!(sent, Sent::Seqno { to, .. } if to.iface() == &iface_2)),
+                "a resend goes out on the interface the request was sent on"
+            );
+        }
+
+        /// 3.8.2.1: "a node SHOULD repeat such a request a small number of times if no route
+        /// becomes feasible within a short time", and Appendix B: "initially 2 seconds, doubled
+        /// every time a request is resent, up to a maximum of three times". A resend is multicast
+        /// on the interface the request went out on, as babeld's are.
+        #[test]
+        fn a_starvation_request_is_resent_with_a_doubling_delay_at_most_three_times() {
+            let mut r = router("node_1");
+            let t0 = Instant::from_secs(0);
+            let (iface, _) = selected_with_unfeasible_fallback(&mut r, t0);
+            retract(&mut r, t0, iface, NEIGHBOUR_1_ADDR);
+            assert_eq!(sent_seqno(&mut r, t0).len(), 1);
+
+            let resend =
+                || seqno_request(TransmitDestination::Multicast(iface), ORIGIN_1, REQUESTED);
+            let at = |millis: u64| t0 + Duration::from_millis(millis);
+
+            assert_eq!(sent_seqno(&mut r, at(1_900)), [], "too early");
+            assert_eq!(sent_seqno(&mut r, at(2_000)), [resend()]);
+            assert_eq!(sent_seqno(&mut r, at(5_900)), [], "the delay doubled");
+            assert_eq!(sent_seqno(&mut r, at(6_000)), [resend()]);
+            assert_eq!(sent_seqno(&mut r, at(13_900)), []);
+            assert_eq!(sent_seqno(&mut r, at(14_000)), [resend()]);
+            assert_eq!(sent_seqno(&mut r, at(40_000)), [], "out of resends");
+
+            assert_eq!(r.pending_seqno.inner.iter().count(), 1, "still remembered");
+            tick(&mut r, t0 + REQUEST_TIMEOUT);
+            assert_eq!(r.pending_seqno.inner.iter().count(), 0, "expired");
+        }
+
+        /// Without the resend in the wake-up, a router with nothing else to do would sleep
+        /// straight through it.
+        #[test]
+        fn the_router_wakes_for_a_pending_resend() {
+            let mut r = router("node_1");
+            let t0 = Instant::from_secs(0);
+            let (iface, _) = selected_with_unfeasible_fallback(&mut r, t0);
+            retract(&mut r, t0, iface, NEIGHBOUR_1_ADDR);
+            assert_eq!(sent_seqno(&mut r, t0).len(), 1);
+
+            let Output::SetTimer(wait) = r.poll_output(t0).expect("poll should succeed") else {
+                panic!("nothing else should be owed");
+            };
+            assert!(
+                wait <= INITIAL_RESEND_DELAY,
+                "woke after {wait:?}, past the resend"
+            );
+            assert_eq!(
+                sent_seqno(&mut r, t0 + wait),
+                [seqno_request(
+                    TransmitDestination::Multicast(iface),
+                    ORIGIN_1,
+                    REQUESTED
+                )]
+            );
+        }
+
+        /// A route at the requested seqno is feasible again, and once it is selected the request
+        /// is satisfied: it is dropped and resent no more.
+        #[test]
+        fn a_satisfying_update_clears_the_request_and_stops_the_resends() {
+            let mut r = router("node_1");
+            let t0 = Instant::from_secs(0);
+            let (iface, _) = selected_with_unfeasible_fallback(&mut r, t0);
+            retract(&mut r, t0, iface, NEIGHBOUR_1_ADDR);
+            assert_eq!(sent_seqno(&mut r, t0).len(), 1);
+            assert_eq!(r.pending_seqno.inner.iter().count(), 1);
+
+            let t1 = t0 + Duration::from_secs(1);
+            advertise(
+                &mut r,
+                t1,
+                iface,
+                NEIGHBOUR_2_ADDR,
+                ORIGIN_1,
+                REQUESTED,
+                BAD_METRIC,
+            );
+            assert!(is_selected(&mut r, iface, NEIGHBOUR_2_ADDR, PREFIX_A, PLEN));
+            assert_eq!(r.pending_seqno.inner.iter().count(), 0);
+
+            for secs in [2, 6, 14] {
+                assert_eq!(
+                    sent_seqno(&mut r, t0 + Duration::from_secs(secs)),
+                    [],
+                    "resent at {secs}s"
+                );
+            }
+        }
+
+        // 3.8.2.1: starvation, with nothing left.
+
+        /// "if it doesn't have any such routes, it MAY still send a seqno request": babeld
+        /// multicasts it on every interface, once.
+        #[test]
+        fn a_lost_route_with_nothing_left_asks_every_interface_once() {
+            let mut r = router("node_1");
+            let t0 = Instant::from_secs(0);
+            let (iface_1, iface_2) = setup(&mut r, t0);
+            advertise(
+                &mut r,
+                t0,
+                iface_1,
+                NEIGHBOUR_1_ADDR,
+                ORIGIN_1,
+                SEQNO,
+                GOOD_METRIC,
+            );
+            drain(&mut r, t0);
+
+            retract(&mut r, t0, iface_1, NEIGHBOUR_1_ADDR);
+
+            let mut seqno_requests = sent_seqno(&mut r, t0);
+            seqno_requests.sort_by_key(|sent| match sent {
+                Sent::Seqno { to, .. } | Sent::Route { to, .. } => *to,
+            });
+            assert_eq!(
+                seqno_requests,
+                [
+                    seqno_request(TransmitDestination::Multicast(iface_1), ORIGIN_1, REQUESTED),
+                    seqno_request(TransmitDestination::Multicast(iface_2), ORIGIN_1, REQUESTED),
+                ]
+            );
+            assert_eq!(r.pending_seqno.inner.iter().count(), 0, "nothing to resend");
+            for secs in [2, 6, 14] {
+                assert_eq!(sent_seqno(&mut r, t0 + Duration::from_secs(secs)), []);
+            }
+        }
+
+        /// babeld's `route_lost` does not ask for a route that was barely usable: "we could be
+        /// dealing with oscillations around the value of INFINITY".
+        #[test]
+        fn a_lost_route_whose_metric_was_above_half_infinity_asks_nothing() {
+            let mut r = router("node_1");
+            let t0 = Instant::from_secs(0);
+            let (iface, _) = setup(&mut r, t0);
+            advertise(
+                &mut r,
+                t0,
+                iface,
+                NEIGHBOUR_1_ADDR,
+                ORIGIN_1,
+                SEQNO,
+                STARVATION_REQUEST_METRIC_LIMIT.raw(),
+            );
+            assert!(
+                route_for(&mut r, iface, NEIGHBOUR_1_ADDR, PREFIX_A, PLEN)
+                    .is_some_and(|route| *route.computed_metric() > STARVATION_REQUEST_METRIC_LIMIT),
+                "the link cost has to push the route past the limit"
+            );
+            drain(&mut r, t0);
+
+            retract(&mut r, t0, iface, NEIGHBOUR_1_ADDR);
+
+            assert_eq!(sent_seqno(&mut r, t0), []);
+        }
+
+        /// babeld asks for the source's seqno unchanged while the source's metric is infinite.
+        /// This router only records a source once it advertises it, so the same case is a source
+        /// it never advertised, and the request asks for the seqno it last heard.
+        #[test]
+        fn a_route_lost_before_it_was_advertised_asks_for_its_seqno_unchanged() {
+            let mut r = router("node_1");
+            let t0 = Instant::from_secs(0);
+            let (iface_1, iface_2) = setup(&mut r, t0);
+            advertise(
+                &mut r,
+                t0,
+                iface_1,
+                NEIGHBOUR_1_ADDR,
+                ORIGIN_1,
+                SEQNO,
+                GOOD_METRIC,
+            );
+            assert_eq!(source_seqno(&r, ORIGIN_1), None);
+
+            retract(&mut r, t0, iface_1, NEIGHBOUR_1_ADDR);
+
+            let seqno_requests = sent_seqno(&mut r, t0);
+            assert_eq!(seqno_requests.len(), 2, "{seqno_requests:?}");
+            for iface in [iface_1, iface_2] {
+                assert!(
+                    seqno_requests.contains(&seqno_request(
+                        TransmitDestination::Multicast(iface),
+                        ORIGIN_1,
+                        SEQNO
+                    )),
+                    "{seqno_requests:?}"
+                );
+            }
+        }
+
+        /// The Hop Count is configurable.
+        #[test]
+        fn a_starvation_request_carries_the_configured_hop_count() {
+            let mut config = BabelRouterConfig::new(RouterId::try_from("node_1").expect("id"));
+            config.set_seqno_request_hop_count(7);
+            let mut r = BabelRouter::new(config);
+            let t0 = Instant::from_secs(0);
+            let (iface, _) = selected_with_unfeasible_fallback(&mut r, t0);
+
+            retract(&mut r, t0, iface, NEIGHBOUR_1_ADDR);
+
+            let [Sent::Seqno { hop_count, .. }] = sent_seqno(&mut r, t0)[..] else {
+                panic!("expected one seqno request");
+            };
+            assert_eq!(hop_count, 7);
+        }
+
+        // 3.8.2.1 via a router-id change.
+
+        /// An update that changes the selected route's router-id and is unfeasible unselects the
+        /// route there and then, before selection could see it lost (babeld's `lost = 1`). The
+        /// request asks for the router-id the route was lost under, not the new one.
+        #[test]
+        fn an_unfeasible_router_id_change_asks_for_the_old_router_id() {
+            let mut r = router("node_1");
+            let t0 = Instant::from_secs(0);
+            let (iface, _) = setup(&mut r, t0);
+
+            // Advertise the destination under ORIGIN_2 at a good metric, so a later update under
+            // it at a worse metric is unfeasible...
+            advertise(
+                &mut r,
+                t0,
+                iface,
+                NEIGHBOUR_1_ADDR,
+                ORIGIN_2,
+                50,
+                GOOD_METRIC,
+            );
+            drain(&mut r, t0);
+            // ...then under ORIGIN_1, which is new and so feasible, and stays selected.
+            advertise(
+                &mut r,
+                t0,
+                iface,
+                NEIGHBOUR_1_ADDR,
+                ORIGIN_1,
+                SEQNO,
+                GOOD_METRIC,
+            );
+            drain(&mut r, t0);
+            assert!(is_selected(&mut r, iface, NEIGHBOUR_1_ADDR, PREFIX_A, PLEN));
+            assert_eq!(source_seqno(&r, ORIGIN_1), Some(SeqNo(SEQNO)));
+
+            // Back to ORIGIN_2, worse than it was advertised at.
+            advertise(
+                &mut r,
+                t0,
+                iface,
+                NEIGHBOUR_1_ADDR,
+                ORIGIN_2,
+                50,
+                BAD_METRIC,
+            );
+            assert!(!is_selected(
+                &mut r,
+                iface,
+                NEIGHBOUR_1_ADDR,
+                PREFIX_A,
+                PLEN
+            ));
+
+            // The route itself is what is left, unfeasible, so it is its neighbour that is asked.
+            assert_eq!(
+                sent_seqno(&mut r, t0),
+                [seqno_request(
+                    unicast(iface, NEIGHBOUR_1_ADDR),
+                    ORIGIN_1,
+                    REQUESTED
+                )]
+            );
+            assert_eq!(r.pending_seqno.inner.iter().count(), 1, "and resent");
+        }
+
+        /// babeld's `route_lost`: a feasible route left over takes the destination, and nothing
+        /// is asked for.
+        #[test]
+        fn an_unfeasible_router_id_change_with_a_feasible_alternative_asks_nothing() {
+            let mut r = router("node_1");
+            let t0 = Instant::from_secs(0);
+            let (iface, _) = setup(&mut r, t0);
+            advertise(
+                &mut r,
+                t0,
+                iface,
+                NEIGHBOUR_1_ADDR,
+                ORIGIN_2,
+                50,
+                GOOD_METRIC,
+            );
+            drain(&mut r, t0);
+            advertise(
+                &mut r,
+                t0,
+                iface,
+                NEIGHBOUR_1_ADDR,
+                ORIGIN_1,
+                SEQNO,
+                GOOD_METRIC,
+            );
+            drain(&mut r, t0);
+            // A feasible alternative under ORIGIN_1 at a newer seqno.
+            advertise(
+                &mut r,
+                t0,
+                iface,
+                NEIGHBOUR_2_ADDR,
+                ORIGIN_1,
+                REQUESTED,
+                BAD_METRIC,
+            );
+            drain(&mut r, t0);
+
+            advertise(
+                &mut r,
+                t0,
+                iface,
+                NEIGHBOUR_1_ADDR,
+                ORIGIN_2,
+                50,
+                BAD_METRIC,
+            );
+
+            assert!(is_selected(&mut r, iface, NEIGHBOUR_2_ADDR, PREFIX_A, PLEN));
+            assert_eq!(sent_seqno(&mut r, t0), []);
+        }
+
+        // 3.8.2.2: unfeasible updates.
+
+        /// "a node SHOULD send a unicast seqno request when it receives an unfeasible update for
+        /// a route that is currently selected", whether or not the route is about to expire.
+        #[test]
+        fn an_unfeasible_update_for_the_selected_route_asks_its_neighbour() {
+            for age in [Duration::ZERO, Duration::from_secs(60)] {
+                let mut r = router("node_1");
+                let t0 = Instant::from_secs(0);
+                let (iface, _) = setup(&mut r, t0);
+                send_updates(
+                    &mut r,
+                    t0,
+                    iface,
+                    NEIGHBOUR_1_ADDR,
+                    ORIGIN_1,
+                    // A hold time of 70 s.
+                    &[UpdateTlv::v6(PLEN, &PREFIX_A_WIRE, GOOD_METRIC)
+                        .seqno(SEQNO)
+                        .interval(2000)],
+                );
+                drain(&mut r, t0);
+                let now = t0 + age;
+                // Whatever the refresh point asks for along the way is not under test.
+                let _ = sent(&mut r, now);
+
+                advertise(
+                    &mut r,
+                    now,
+                    iface,
+                    NEIGHBOUR_1_ADDR,
+                    ORIGIN_1,
+                    SEQNO,
+                    BAD_METRIC,
+                );
+
+                assert!(is_selected(&mut r, iface, NEIGHBOUR_1_ADDR, PREFIX_A, PLEN));
+                assert_eq!(
+                    sent_seqno(&mut r, now),
+                    [seqno_request(
+                        unicast(iface, NEIGHBOUR_1_ADDR),
+                        ORIGIN_1,
+                        REQUESTED
+                    )],
+                    "route {age:?} old"
+                );
+                assert_eq!(r.pending_seqno.inner.iter().count(), 0, "not resent");
+            }
+        }
+
+        /// The RFC's "unfeasible update from a currently unselected neighbour that is preferable
+        /// to the currently selected route": babeld asks once it is at least 512 better.
+        #[test]
+        fn a_new_unfeasible_route_much_better_than_the_selected_one_asks_its_neighbour() {
+            let mut r = router("node_1");
+            let t0 = Instant::from_secs(0);
+            let (iface, _) = setup(&mut r, t0);
+            advertise(
+                &mut r,
+                t0,
+                iface,
+                NEIGHBOUR_1_ADDR,
+                ORIGIN_1,
+                SEQNO,
+                BAD_METRIC,
+            );
+            drain(&mut r, t0);
+
+            // An older seqno is unfeasible at any metric.
+            advertise(
+                &mut r,
+                t0,
+                iface,
+                NEIGHBOUR_2_ADDR,
+                ORIGIN_1,
+                SEQNO - 1,
+                BAD_METRIC - UNFEASIBLE_REQUEST_METRIC_IMPROVEMENT,
+            );
+
+            assert_eq!(
+                sent_seqno(&mut r, t0),
+                [seqno_request(
+                    unicast(iface, NEIGHBOUR_2_ADDR),
+                    ORIGIN_1,
+                    REQUESTED
+                )]
+            );
+        }
+
+        #[test]
+        fn a_new_unfeasible_route_not_much_better_than_the_selected_one_asks_nothing() {
+            let mut r = router("node_1");
+            let t0 = Instant::from_secs(0);
+            let (iface, _) = setup(&mut r, t0);
+            advertise(
+                &mut r,
+                t0,
+                iface,
+                NEIGHBOUR_1_ADDR,
+                ORIGIN_1,
+                SEQNO,
+                BAD_METRIC,
+            );
+            drain(&mut r, t0);
+
+            advertise(
+                &mut r,
+                t0,
+                iface,
+                NEIGHBOUR_2_ADDR,
+                ORIGIN_1,
+                SEQNO - 1,
+                BAD_METRIC - UNFEASIBLE_REQUEST_METRIC_IMPROVEMENT + 1,
+            );
+
+            assert_eq!(sent_seqno(&mut r, t0), []);
+        }
+
+        /// The same check applies to a route the router already holds but has not selected.
+        #[test]
+        fn an_unselected_route_turning_much_better_but_unfeasible_asks_its_neighbour() {
+            let mut r = router("node_1");
+            let t0 = Instant::from_secs(0);
+            let (iface, _) = setup(&mut r, t0);
+            advertise(
+                &mut r,
+                t0,
+                iface,
+                NEIGHBOUR_1_ADDR,
+                ORIGIN_1,
+                SEQNO,
+                BAD_METRIC,
+            );
+            drain(&mut r, t0);
+            advertise(
+                &mut r,
+                t0,
+                iface,
+                NEIGHBOUR_2_ADDR,
+                ORIGIN_1,
+                SEQNO,
+                BAD_METRIC * 2,
+            );
+            assert_eq!(sent_seqno(&mut r, t0), [], "not preferable yet");
+
+            advertise(
+                &mut r,
+                t0,
+                iface,
+                NEIGHBOUR_2_ADDR,
+                ORIGIN_1,
+                SEQNO - 1,
+                GOOD_METRIC,
+            );
+
+            assert_eq!(
+                sent_seqno(&mut r, t0),
+                [seqno_request(
+                    unicast(iface, NEIGHBOUR_2_ADDR),
+                    ORIGIN_1,
+                    REQUESTED
+                )]
+            );
+        }
+
+        /// With nothing selected, any unfeasible update is preferable.
+        #[test]
+        fn an_unfeasible_update_with_nothing_selected_asks_its_neighbour() {
+            let mut r = router("node_1");
+            let t0 = Instant::from_secs(0);
+            let (iface, _) = setup(&mut r, t0);
+            advertise(
+                &mut r,
+                t0,
+                iface,
+                NEIGHBOUR_1_ADDR,
+                ORIGIN_1,
+                SEQNO,
+                GOOD_METRIC,
+            );
+            drain(&mut r, t0);
+            retract(&mut r, t0, iface, NEIGHBOUR_1_ADDR);
+            // The starvation request for the loss.
+            assert_eq!(sent_seqno(&mut r, t0).len(), 2);
+
+            advertise(
+                &mut r,
+                t0,
+                iface,
+                NEIGHBOUR_2_ADDR,
+                ORIGIN_1,
+                SEQNO - 1,
+                BAD_METRIC,
+            );
+
+            assert_eq!(
+                sent_seqno(&mut r, t0),
+                [seqno_request(
+                    unicast(iface, NEIGHBOUR_2_ADDR),
+                    ORIGIN_1,
+                    REQUESTED
+                )]
+            );
+        }
+
+        /// babeld: "Probably a source that lost its seqno. Let it time-out."
+        #[test]
+        fn an_unfeasible_update_far_behind_the_source_table_asks_nothing() {
+            let lag = UNFEASIBLE_REQUEST_SEQNO_LAG_LIMIT;
+            for (behind, asks) in [(lag, true), (lag + 1, false)] {
+                let mut r = router("node_1");
+                let t0 = Instant::from_secs(0);
+                let (iface, _) = setup(&mut r, t0);
+                advertise(
+                    &mut r,
+                    t0,
+                    iface,
+                    NEIGHBOUR_1_ADDR,
+                    ORIGIN_1,
+                    500,
+                    GOOD_METRIC,
+                );
+                drain(&mut r, t0);
+
+                advertise(
+                    &mut r,
+                    t0,
+                    iface,
+                    NEIGHBOUR_1_ADDR,
+                    ORIGIN_1,
+                    500 - behind,
+                    GOOD_METRIC,
+                );
+
+                let expected = if asks {
+                    alloc::vec![seqno_request(
+                        unicast(iface, NEIGHBOUR_1_ADDR),
+                        ORIGIN_1,
+                        501
+                    )]
+                } else {
+                    alloc::vec![]
+                };
+                assert_eq!(sent_seqno(&mut r, t0), expected, "{behind} behind");
+            }
+        }
+
+        // Section 4: unsatisfied requests and the metric-rise Route Request.
+
+        /// The selected route `(PREFIX_A, NEIGHBOUR_1)` at [`GOOD_METRIC`] on two interfaces,
+        /// advertised onwards, with a request for [`REQUESTED`] pending if `pending`.
+        fn settled_with_request(
+            r: &mut BabelRouter<'static>,
+            now: Instant,
+            pending: bool,
+        ) -> (InterfaceHandle, InterfaceHandle) {
+            let (iface_1, iface_2) = setup(r, now);
+            advertise(
+                r,
+                now,
+                iface_1,
+                NEIGHBOUR_1_ADDR,
+                ORIGIN_1,
+                SEQNO,
+                GOOD_METRIC,
+            );
+            drain(r, now);
+            if pending {
+                r.pending_seqno
+                    .record(
+                        now,
+                        SeqnoRequest::originated(
+                            now,
+                            dest(PREFIX_A, PLEN),
+                            RouterId::from(&ORIGIN_1),
+                            SeqNo(REQUESTED),
+                            iface_1,
+                            DEFAULT_SEQNO_REQUEST_HOP_COUNT,
+                            INITIAL_RESEND_DELAY,
+                        ),
+                    )
+                    .expect("the pending table has room");
+            }
+            (iface_1, iface_2)
+        }
+
+        /// babeld's `send_triggered_update` reaches its +288 Route Request for a small
+        /// same-source rise while the route answers an unsatisfied request.
+        #[test]
+        fn a_small_rise_on_a_route_answering_a_pending_request_asks_for_a_route() {
+            let mut r = router("node_1");
+            let t0 = Instant::from_secs(0);
+            let (iface_1, iface_2) = settled_with_request(&mut r, t0, true);
+
+            advertise(
+                &mut r,
+                t0,
+                iface_1,
+                NEIGHBOUR_1_ADDR,
+                ORIGIN_1,
+                REQUESTED,
+                GOOD_METRIC + ROUTE_REQUEST_METRIC_INCREASE,
+            );
+
+            let mut route_requests: Vec<_> = sent(&mut r, t0)
+                .into_iter()
+                .filter(|sent| matches!(sent, Sent::Route { .. }))
+                .collect();
+            route_requests.sort_by_key(|sent| match sent {
+                Sent::Seqno { to, .. } | Sent::Route { to, .. } => *to,
+            });
+            assert_eq!(
+                route_requests,
+                [
+                    route_request(TransmitDestination::Multicast(iface_1)),
+                    route_request(TransmitDestination::Multicast(iface_2)),
+                ]
+            );
+            assert_eq!(
+                r.pending_seqno.inner.iter().count(),
+                0,
+                "and the update satisfied the request"
+            );
+        }
+
+        #[test]
+        fn the_same_rise_with_no_pending_request_asks_nothing() {
+            let mut r = router("node_1");
+            let t0 = Instant::from_secs(0);
+            let (iface_1, _) = settled_with_request(&mut r, t0, false);
+
+            advertise(
+                &mut r,
+                t0,
+                iface_1,
+                NEIGHBOUR_1_ADDR,
+                ORIGIN_1,
+                REQUESTED,
+                GOOD_METRIC + ROUTE_REQUEST_METRIC_INCREASE,
+            );
+
+            assert_eq!(sent(&mut r, t0), []);
+        }
+
+        // Interaction with forwarding.
+
+        /// babeld's `request_redundant`: a request this router will still resend makes a matching
+        /// one from a neighbour redundant, however long ago it was recorded.
+        #[test]
+        fn a_request_matching_one_still_to_be_resent_is_not_forwarded() {
+            let mut r = router("node_1");
+            let t0 = Instant::from_secs(0);
+            let (iface, _) = settled_with_request(&mut r, t0, true);
+
+            // Well past the "fairly recent" window, and before the first resend.
+            let t1 = t0 + Duration::from_millis(1_500);
+            let pkt = PacketBuilder::new()
+                .seqno_request(2, PLEN, REQUESTED, 3, ORIGIN_1, &PREFIX_A_WIRE)
+                .build();
+            r.handle_input(
+                t1,
+                receive(iface, NEIGHBOUR_2_ADDR, ReceiveDestination::Unicast, &pkt),
+            )
+            .expect("handle_input should succeed");
+
+            assert_eq!(sent_seqno(&mut r, t1), [], "not forwarded");
+            let pending: Vec<_> = r.pending_seqno.inner.iter().collect();
+            assert_eq!(pending.len(), 1);
+            assert_eq!(*pending[0].send_to(), None, "nothing queued to forward");
+        }
+
+        // Running out of room.
+
+        /// A starvation request the pending table has no room for still goes out, once. Nothing
+        /// is left claiming it will be resent.
+        #[test]
+        fn a_full_pending_table_still_sends_the_starvation_request_once() {
+            let mut r = router("node_1");
+            let t0 = Instant::from_secs(0);
+            let (iface, _) = selected_with_unfeasible_fallback(&mut r, t0);
+            r.pending_seqno = PendingSeqnoRequestTable::new_with_storage(
+                Vec::<Option<SeqnoRequest<NoExtension>>>::new().leak(),
+            );
+
+            retract(&mut r, t0, iface, NEIGHBOUR_1_ADDR);
+
+            assert_eq!(
+                sent_seqno(&mut r, t0),
+                [seqno_request(
+                    unicast(iface, NEIGHBOUR_2_ADDR),
+                    ORIGIN_1,
+                    REQUESTED
+                )]
+            );
+            assert_eq!(r.pending_seqno.inner.iter().count(), 0);
+            for secs in [2, 6, 14] {
+                assert_eq!(sent_seqno(&mut r, t0 + Duration::from_secs(secs)), []);
+            }
+        }
+
+        /// A starvation request the request queue has no room for is not recorded either: nothing
+        /// waits on, or resends, a request that never went out.
+        #[test]
+        fn a_full_request_queue_records_nothing() {
+            let mut r = router("node_1");
+            let t0 = Instant::from_secs(0);
+            let (iface, _) = selected_with_unfeasible_fallback(&mut r, t0);
+            r.request_queue = RequestQueue::new_with_storage(Vec::new().leak());
+
+            retract(&mut r, t0, iface, NEIGHBOUR_1_ADDR);
+
+            assert_eq!(sent_seqno(&mut r, t0), []);
+            assert_eq!(r.pending_seqno.inner.iter().count(), 0);
         }
     }
 }
